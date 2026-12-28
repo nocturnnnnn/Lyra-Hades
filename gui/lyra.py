@@ -15,7 +15,7 @@ from core import lyra_context as context
 from gui.lyra_call import Call,choose_devices
 from gui.lyra_wake import Wake
 from core import lyra_startup
-from core.personas import persona
+from core.personas import persona, HADES
 from core import lyra_transport as api
 
 
@@ -213,13 +213,27 @@ class Hud(MainWindow):
         self._input.setPlaceholderText("Ask a question…")
         self._drop_zone.hide()
         self._context_btn=IconButton("chip",36,"REVIEW CONTEXT   /   LIVE")
-        self._input.textChanged.connect(lambda draft:self._context_btn.setText(
-            "REVIEW CONTEXT   /   "+("MESSAGE" if draft.strip() else "LIVE")))
+        self._input.textChanged.connect(self._context_label)
         self._context_btn.setAccessibleName("Review context")
         self._context_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._context_btn.setToolTip("Choose facts and recent replies for this draft, or leave it empty for Live.")
         self._context_btn.clicked.connect(self._review_context)
-        self._cmd_panel.body.insertWidget(0,self._context_btn)
+        self._code_btn=IconButton("chip",36,"CODE")
+        self._code_btn.setAccessibleName("Hades Code and reasoning")
+        self._code_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._code_btn.setToolTip("Separate Groq and OpenRouter workspace · /code")
+        self._code_btn.setFixedWidth(87)
+        self._code_btn.clicked.connect(self._open_code)
+        row=QHBoxLayout()
+        row.addWidget(self._context_btn,1)
+        row.addWidget(self._code_btn)
+        self._cmd_panel.body.insertLayout(0,row)
+        self._code_setup=QPushButton("HADES CODE  /  KEYS")
+        self._code_setup.setStyleSheet(self._BTN_DIM)
+        self._code_setup.setFixedHeight(30)
+        self._code_setup.clicked.connect(self._open_code)
+        self._quick_drawer.body.insertWidget(1,self._code_setup)
+        self._context_label()
         self._voice_control=VoiceVolume(self._assistant_name,self._cmd_panel)
         self._voice_control.save_failed.connect(lambda:self._log.append_log(
             "SYS: Voice volume changed for this session. Could not save the setting."))
@@ -443,6 +457,7 @@ class Hud(MainWindow):
         role=persona(name)
         super()._apply_name_update(role.name,user_name,ui_color or role.accent,role.voice)
         self._voice_control.select(role.name)
+        self._context_label()
         self.ready_hint()
 
     def _toggle_persona(self):
@@ -497,6 +512,27 @@ class Hud(MainWindow):
         self._persona_fade.finish()
         super().closeEvent(event)
 
+    def _context_label(self):
+        coding=persona(self._assistant_name) is HADES
+        self._code_btn.setVisible(coding)
+        self._code_setup.setVisible(coding)
+        target="MESSAGE" if self._input.text().strip() else "LIVE"
+        self._context_btn.setText("CONTEXT / "+target if coding else "REVIEW CONTEXT   /   "+target)
+
+    def _open_code(self, checked=False, *, draft=""):
+        if self.call or self.pending or persona(self._assistant_name) is not HADES:
+            self._log.append_log("SYS: Finish the current request and switch to Hades for Code.")
+            return
+        from gui.hades_code import CodeDesk
+        self._close_setup()
+        self._close_controls()
+        dialog=CodeDesk(self,draft)
+        try:
+            dialog.exec()
+        finally:
+            dialog.cancel()
+            dialog.deleteLater()
+
     def _review_context(self):
         if self.call or self.pending:
             self._log.append_log("SYS: End Live or wait for the current reply before reviewing context.")
@@ -531,6 +567,12 @@ class Hud(MainWindow):
             return
         cmd=text.casefold().strip(" .!?")
         role=persona(self._assistant_name)
+        if text.split(maxsplit=1)[0].casefold()=="/code":
+            draft=text[5:].strip()
+            if role is HADES and not self.call and not self.pending:
+                self._input.clear()
+            self._open_code(draft=draft)
+            return
         if cmd=="/off":
             self._disconnect_button()
             self._input.clear()
@@ -565,7 +607,7 @@ class Hud(MainWindow):
             self._show_content(role.name+" — Local",local)
             return
         if cmd in ("help","/help"):
-            self._log.append_log(f"{role.name}: {role.voice} · /chat setup, /off disconnect, /memory facts. Context reviews a draft or Live. F11 fullscreen, F4 voice.")
+            self._log.append_log(f"{role.name}: {role.voice} · /chat setup, /off disconnect, /memory facts, /code Hades workspace. Context reviews a draft or Live. F11 fullscreen, F4 voice.")
             self._input.clear()
             return
         if cmd=="/chat":

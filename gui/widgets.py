@@ -20,7 +20,7 @@ from PyQt6.QtCore import (
     QEvent,
     QEasingCurve, QLineF, QMimeData, QObject, QParallelAnimationGroup, QPointF,
     QPoint, QPropertyAnimation, QRect, QRectF, QSize, QSizeF, Qt, QTimer,
-    QUrl, pyqtSignal,
+    QUrl, pyqtSignal, pyqtSlot,
 )
 from PyQt6.QtGui import (
     QBrush, QColor, QConicalGradient, QCursor, QDragEnterEvent, QDropEvent, QFont,
@@ -582,6 +582,10 @@ class HoloPanel(QWidget):
         self._side, self._index = "", 0
         self._reveal, self._flash, self._hover = 1.0, 0.0, False
         self._mask = None
+        self._flash_anim = self._reveal_anim = None
+        self._delay = QTimer(self)
+        self._delay.setSingleShot(True)
+        self._delay.timeout.connect(self._reveal_start)
         self.body = QVBoxLayout(self)
         top = self.HEADER + 5 if title else pad
         self.body.setContentsMargins(pad + 2, top, pad + 2, pad + 2)
@@ -719,16 +723,23 @@ class HoloPanel(QWidget):
         self._mask.setGeometry(self.rect())
         self._mask.show()
         self._mask.raise_()
-        a = QVariantAnimation(self)
-        a.setStartValue(0.0)
-        a.setEndValue(1.0)
-        a.setDuration(700)
-        a.setEasingCurve(_E.Type.OutCubic)
-        a.valueChanged.connect(self._on_reveal)
-        self._reveal_anim = a
+        if self._reveal_anim is None:
+            a = self._reveal_anim = QVariantAnimation(self)
+            a.setStartValue(0.0)
+            a.setEndValue(1.0)
+            a.setDuration(700)
+            a.setEasingCurve(_E.Type.OutCubic)
+            a.valueChanged.connect(self._on_reveal)
+        self._reveal_anim.stop()
         self.update()
-        QTimer.singleShot(max(0, int(delay_ms)), a.start)
+        self._delay.start(max(0, int(delay_ms)))
 
+    @pyqtSlot()
+    def _reveal_start(self):
+        if self.isVisible():
+            self._reveal_anim.start()
+
+    @pyqtSlot("QVariant")
     def _on_reveal(self, v) -> None:
         self._reveal = float(v)
         if self._mask is not None:
@@ -743,18 +754,35 @@ class HoloPanel(QWidget):
         if not LOOK.hud or LOOK.motion <= 0 or self._reveal < 1.0:
             return
         from PyQt6.QtCore import QVariantAnimation
-        a = QVariantAnimation(self)
-        a.setStartValue(0.0)
-        a.setEndValue(1.0)
-        a.setDuration(650)
+        if not self.isVisible():
+            return
+        if self._flash_anim is None:
+            a = self._flash_anim = QVariantAnimation(self)
+            a.setStartValue(0.0)
+            a.setEndValue(1.0)
+            a.setDuration(650)
+            a.valueChanged.connect(self._flash_step)
+        self._flash_anim.stop()
+        self._flash_anim.start()
 
-        def step(v):
-            self._flash = float(v)
-            self.update()
-        a.valueChanged.connect(step)
-        a.finished.connect(lambda: setattr(self, "_flash", 0.0))
-        self._flash_anim = a
-        a.start()
+    @pyqtSlot("QVariant")
+    def _flash_step(self, value):
+        self._flash = float(value) if value < 1 else 0.
+        self.update()
+
+    def hideEvent(self, event):
+        # Hidden windows can outlive their Python owners during teardown.
+        # Disconnect timing from their lifetime and never retain a lambda
+        # capturing a panel on the Qt animation driver.
+        self._delay.stop()
+        for animation in (self._flash_anim, self._reveal_anim):
+            if animation is not None:
+                animation.stop()
+        self._flash = 0.
+        self._reveal = 1.
+        if self._mask is not None:
+            self._mask.hide()
+        super().hideEvent(event)
 
     def enterEvent(self, e):
         super().enterEvent(e)

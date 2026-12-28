@@ -30,10 +30,21 @@ python main.py
 
 Gemini processes submitted messages and live call audio remotely. **Review Context** lets you choose additional information to share.
 
-## Current milestone
+## Hades Code · optional preview
 
-[0.1.0-alpha.1 · Interruptible voice prototype](https://github.com/nocturnnnnn/Lyra-Hades/milestone/1)
+Switch to **Hades → Code** or type `/code` followed by a question. This workspace is independent of the normal Gemini composer and Charon voice. No Gemini key is needed for Code. Closing the workspace discards its current task and undo state.
 
-The dashboard supports text chat, live calls, reconnecting, reactive audio rings and temperature-aware animation. The current entry point keeps unrestricted desktop automation disabled.
+1. Check your organization's [Groq limits](https://console.groq.com/docs/rate-limits). Use a **Free** organization with billing disabled. Create a [Groq API key](https://console.groq.com/keys) and enter it under **Code → Key settings → Save / replace**. It goes to the desktop keyring through Secret Service. The app cannot verify account billing, so check before each send. If unsure, cancel.
+2. **Review request** shows the body for `openai/gpt-oss-120b`. Inspect it, check the consent box and choose **Send once**. A provider may process or retain shared content. Local memory, chat history, credentials for other services and Live audio are excluded.
+3. Optionally select OpenRouter in the Code dropdown and save a separate [OpenRouter key](https://openrouter.ai/keys) there. After a quota or availability failure, **Review GLM Free** offers a separate request. You can decline. Hades rechecks the [GLM 5.3 Free endpoint](https://openrouter.ai/api/v1/models/z-ai/glm-5.3:free/endpoints) before sending. Only `z-ai/glm-5.3:free` via `decart/fp4` is allowed, with zero price caps, tool support required and provider fallback disabled. Missing or changed eligibility blocks the request. No paid credits are required. **Forget key** removes the selected provider's local key.
 
-The next field check is whether soft interruptions work consistently over both speakers and headphones without room echo cutting off replies.
+### Review one Python change
+
+Choose a project and select one existing UTF-8 Python file with LF line endings, up to 12,000 bytes. The whole selected file goes into the request preview. Secret checks can miss private data, so review the source yourself. Ask for one targeted change. Hades may answer in prose or propose a replacement. The app builds the diff locally. **Review edit** requires a separate approval before writing. Changed originals invalidate the proposal.
+
+After applying, the app reads the file back and checks Python syntax. **Undo edit** restores the previous content after confirmation, until the next edit, file selection or close. No project scripts, test commands, shell or dependency installers run. A syntax check does not establish correct behavior.
+
+## Milestones
+
+- [Interruptible voice alpha](https://github.com/nocturnnnnn/Lyra-Hades/milestone/1) shipped with the reactive dashboard and per-voice volume. Real-room echo handling still needs field checks.
+- Hades Code adds reviewed provider routing and single-file changes. Its checks use simulated provider replies, isolated Qt sessions and public model metadata. Authenticated inference and edits to real projects remain unverified.
