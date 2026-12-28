@@ -2,7 +2,7 @@
 from PyQt6.QtCore import QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QSlider, QWidget
 
-from core.personas import HADES, LYRA, persona
+from core.personas import HADES, LYRA
 from gui.style import px_font
 from gui.theme import C
 from memory import config_manager as config
@@ -52,7 +52,7 @@ class VoiceVolume(QWidget):
         self.slider.valueChanged.connect(self._changed)
 
     def select(self, name):
-        role = persona(name)
+        role = config.live_persona(name)
         self._name = role.name
         self.value = self._levels[self._name]
         with QSignalBlocker(self.slider):

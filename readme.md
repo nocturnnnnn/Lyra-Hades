@@ -10,10 +10,14 @@ A personal voice assistant for Arch Linux and Hyprland, built on [Mark-LVIII](ht
 |---|---|---|
 | Style | Warm, conversational | Calm, analytical |
 | Best for | Everyday questions and conversation | Research discussion and technical explanations |
-| Voice | Aoede | Charon |
+| Default Live voice | Aoede | Charon |
 | HUD | Moonlight blue | Crimson |
 
-Click the name in the upper-left corner to switch. Changing personalities ends an active call. Each voice remembers its own playback volume, starting at 55%.
+Click the name in the upper-left corner to switch. Changing personalities ends an active call. Each personality remembers its own playback volume, starting at 55%.
+
+In **Setup → Customise Assistant**, choose a Gemini Live voice for each personality and click **Apply Changes**. Suggestions appear first, followed by the remaining [Live presets](https://docs.cloud.google.com/gemini/platform/models/live-api/configure-language-voice). Saving makes no request. Start the next call with **F4** to hear your choice. Hades asks for a calm British delivery in English. The accent can vary by voice and model.
+
+Both assistants can use “sir” occasionally. Turn this off in the same panel to skip the title. Gemini receives a style instruction with your chat or call. This setting does not send your local name or profile.
 
 ## Start a conversation
 
@@ -32,7 +36,7 @@ Gemini processes submitted messages and live call audio remotely. **Review Conte
 
 ## Hades Code · optional preview
 
-Switch to **Hades → Code** or type `/code` followed by a question. This workspace is independent of the normal Gemini composer and Charon voice. No Gemini key is needed for Code. Closing the workspace discards its current task and undo state.
+Switch to **Hades → Code** or type `/code` followed by a question. This workspace is independent of the normal Gemini composer and Live voice. No Gemini key is needed for Code. Closing the workspace discards its current task and undo state.
 
 1. Check your organization's [Groq limits](https://console.groq.com/docs/rate-limits). Use a **Free** organization with billing disabled. Create a [Groq API key](https://console.groq.com/keys) and enter it under **Code → Key settings → Save / replace**. It goes to the desktop keyring through Secret Service. The app cannot verify account billing, so check before each send. If unsure, cancel.
 2. **Review request** shows the body for `openai/gpt-oss-120b`. Inspect it, check the consent box and choose **Send once**. A provider may process or retain shared content. Local memory, chat history, credentials for other services and Live audio are excluded.

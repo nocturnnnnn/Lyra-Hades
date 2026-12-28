@@ -1,3 +1,4 @@
+from dataclasses import replace
 import functools
 import json
 import os
@@ -5,6 +6,8 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+from core.personas import LIVE_VOICES as AVAILABLE_VOICES, Persona, persona
 
 def get_base_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -144,8 +147,17 @@ def save_assistant_config(assistant_name: str, user_name: str) -> None:
 # ── Assistant voice ──────────────────────────────────────────────────────────
 # Gemini Live prebuilt voices. Names are proper nouns — identical in every
 # language, so this list is safe to show verbatim in any locale.
-AVAILABLE_VOICES = ["Charon", "Puck", "Kore", "Fenrir", "Aoede"]
 DEFAULT_VOICE    = "Aoede"
+
+
+def live_persona(name: str) -> Persona:
+    """Snapshot only the approved style and voice fields for one request."""
+    role = persona(name)
+    data = load_api_keys()
+    choices = data.get("live_voices")
+    voice = choices.get(role.name) if isinstance(choices, dict) else None
+    return replace(role, voice=voice if voice in AVAILABLE_VOICES else role.voice,
+                   use_sir=data.get("address_as_sir", True) is True)
 
 
 def get_voice() -> str:

@@ -16,6 +16,7 @@ from gui.lyra_call import Call,choose_devices
 from gui.lyra_wake import Wake
 from core import lyra_startup
 from core.personas import persona, HADES
+from memory.config_manager import live_persona
 from core import lyra_transport as api
 
 
@@ -23,7 +24,7 @@ class Setup(QDialog):
 
     def __init__(self,home):
         super().__init__(home)
-        self.role=persona(home._assistant_name)
+        self.role=live_persona(home._assistant_name)
         self.grant=None
         self.pins={}
         self.busy=False
@@ -429,7 +430,7 @@ class Hud(MainWindow):
 
     def _start_live(self,extra="",voice_notes=False):
         self._persona_fade.finish()
-        grant=api.Grant(self.digest,api.LIVE,persona(self._assistant_name),monotonic()+900,True,extra,voice_notes)
+        grant=api.Grant(self.digest,api.LIVE,live_persona(self._assistant_name),monotonic()+900,True,extra,voice_notes)
         self.call=Call(self,grant)
         self.expire()
         self._file_hint.setText("Connecting to Gemini Live · mic off · F4 cancels")
@@ -448,19 +449,20 @@ class Hud(MainWindow):
         overlay=self._customize_overlay
         overlay._name_input.setReadOnly(True)
         overlay._name_input.setToolTip("Select Lyra or Hades using the top-left name")
-        for button in overlay._voice_btns.values():
-            button.setEnabled(False)
-            button.setToolTip("Voice follows the selected persona")
 
     def _apply_name_update(self,name,user_name,ui_color="",voice=""):
-        self.disconnect_ai()
-        role=persona(name)
+        role=live_persona(name)
+        if role.name != persona(self._assistant_name).name:
+            self.disconnect_ai()
         super()._apply_name_update(role.name,user_name,ui_color or role.accent,role.voice)
         self._voice_control.select(role.name)
         self._context_label()
-        self.ready_hint()
+        if not self.call and not self.pending:
+            self.ready_hint()
 
     def _toggle_persona(self):
+        if self._customize_overlay and self._customize_overlay.isVisible():
+            self._customize_overlay._cancel()
         if self.call:
             self.call.end()
         self.expire()
@@ -544,14 +546,14 @@ class Hud(MainWindow):
         if text.startswith("/"):
             self._log.append_log("SYS: Use a question, or leave the composer empty for Live.")
             return
-        role=persona(self._assistant_name)
+        role=live_persona(self._assistant_name)
         dialog=Review(self,role,text)
         try:
             if not dialog.exec():
                 return
             if (self.call or self.pending or not self.digest or not self.isVisible()
                     or self.isMinimized() or self._input.text().strip()!=text
-                    or role!=persona(self._assistant_name) or not dialog.current()):
+                    or role!=live_persona(self._assistant_name) or not dialog.current()):
                 self._log.append_log("SYS: Context changed. Review the request again.")
                 return
             if text:
@@ -566,10 +568,10 @@ class Hud(MainWindow):
         if not text:
             return
         cmd=text.casefold().strip(" .!?")
-        role=persona(self._assistant_name)
+        role=live_persona(self._assistant_name)
         if text.split(maxsplit=1)[0].casefold()=="/code":
             draft=text[5:].strip()
-            if role is HADES and not self.call and not self.pending:
+            if role.name == HADES.name and not self.call and not self.pending:
                 self._input.clear()
             self._open_code(draft=draft)
             return
@@ -615,7 +617,8 @@ class Hud(MainWindow):
             self._open_providers()
             return
         if not self.digest and cmd in ("hello","hey","hi","halo","hai"):
-            self._log.append_log(f"{role.name}: Hello! I’m {role.name.title()}. Press F4 to connect Gemini.")
+            greeting="Hello, sir!" if role.use_sir else "Hello!"
+            self._log.append_log(f"{role.name}: {greeting} I’m {role.name.title()}. Press F4 to connect Gemini.")
             self._input.clear()
             return
         if not self.digest:
@@ -627,7 +630,7 @@ class Hud(MainWindow):
         self._submit(text)
 
     def _submit(self,text,extra=""):
-        role=persona(self._assistant_name)
+        role=live_persona(self._assistant_name)
         self.chat=grant=api.Grant(self.digest,api.TEXT,role,monotonic()+900,True,extra)
         self.question=text
         self.pending=True

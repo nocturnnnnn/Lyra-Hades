@@ -57,6 +57,8 @@ def remember_request(text):
 def local_answer(role, text):
     """Local identity and explicit recall never require a key or consent."""
     query = re.sub(r"^(?:(?:hey|hi|hello|halo|hai|lyra|hades) )+", "", normalized(text))
+    if query == role.name.casefold():
+        return "Yes, sir?" if role.use_sir else "Yes?"
     if query in {"who are you","who is this","who am i talking to","who am i speaking to",
                  "what is your name","what s your name","whats your name","siapa kamu","siapa ini","siapa namamu"}:
         return ("Aku " if query.startswith("siapa") else "I’m ") + role.name.title() + "."

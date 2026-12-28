@@ -27,7 +27,7 @@ from PyQt6.QtGui import (
     QPen, QPixmap, QRadialGradient, QShortcut,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter,
     QGraphicsScene, QGraphicsView, QGraphicsPixmapItem,
     QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar, QSlider,
@@ -289,7 +289,7 @@ class CustomizeOverlay(QWidget):
     _OW, _OH = 400, 588
 
     def __init__(self, assistant_name="LYRA", user_name="",
-                 ui_color=DEFAULT_UI_COLOR, voice="", parent=None):
+                 ui_color=DEFAULT_UI_COLOR, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
@@ -319,47 +319,65 @@ class CustomizeOverlay(QWidget):
         sep.setStyleSheet(f"color: {C.BORDER}; margin: 2px 0;")
         lay.addWidget(sep)
 
-        lay.addWidget(_lbl("ASSISTANT NAME", 8, color=C.TEXT_DIM,
-                            align=Qt.AlignmentFlag.AlignLeft))
+        from core.personas import LYRA, HADES, LIVE_VOICES, VOICE_SUGGESTIONS, persona
+        from memory.config_manager import live_persona
+
         self._name_input = QLineEdit(assistant_name)
-        self._name_input.setFont(hud_font(10))
-        self._name_input.setFixedHeight(32)
-        self._name_input.setStyleSheet(_fs)
-        lay.addWidget(self._name_input)
-
-        lay.addSpacing(4)
-        lay.addWidget(_lbl("YOUR NAME  (leave blank for default sir / efendim)", 8,
-                            color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
         self._user_input = QLineEdit(user_name)
-        self._user_input.setPlaceholderText("e.g.  Tony   (leave blank for auto)")
-        self._user_input.setFont(hud_font(10))
-        self._user_input.setFixedHeight(32)
-        self._user_input.setStyleSheet(_fs)
-        lay.addWidget(self._user_input)
+        self._user_input.setPlaceholderText("Optional")
+        names = QHBoxLayout()
+        for title, field in (("ASSISTANT", self._name_input), ("YOUR NAME  ·  LOCAL", self._user_input)):
+            column = QVBoxLayout()
+            column.setSpacing(4)
+            label = _lbl(title, 8, color=C.TEXT_MED, align=Qt.AlignmentFlag.AlignLeft)
+            label.setBuddy(field)
+            field.setFont(hud_font(10))
+            field.setFixedHeight(30)
+            field.setStyleSheet(_fs)
+            column.addWidget(label)
+            column.addWidget(field)
+            names.addLayout(column, 1)
+        lay.addLayout(names)
 
-        # ── Assistant voice — Gemini prebuilt voices ─────────────────────────
-        # Names are language-neutral proper nouns, so the row reads the same in
-        # every locale. Selecting one and applying rebuilds the Live session.
-        from memory.config_manager import AVAILABLE_VOICES, DEFAULT_VOICE
-        lay.addSpacing(4)
-        lay.addWidget(_lbl("ASSISTANT VOICE", 8, color=C.TEXT_DIM,
-                            align=Qt.AlignmentFlag.AlignLeft))
-        self._sel_voice   = (voice or DEFAULT_VOICE)
-        if self._sel_voice not in AVAILABLE_VOICES:
-            self._sel_voice = DEFAULT_VOICE
-        self._voice_btns: dict[str, QPushButton] = {}
-        voice_row = QHBoxLayout(); voice_row.setSpacing(4)
-        for _v in AVAILABLE_VOICES:
-            b = QPushButton(_v)
-            b.setCheckable(True)
-            b.setFixedHeight(28)
-            b.setFont(hud_font(8, QFont.Weight.Bold))
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.clicked.connect(lambda _=False, name=_v: self._on_voice_pick(name))
-            self._voice_btns[_v] = b
-            voice_row.addWidget(b)
+        lay.addWidget(_lbl("GEMINI LIVE   /   NEXT CALL", 9, True))
+        voice_row = QHBoxLayout()
+        self.voice_pickers = {}
+        lyra = live_persona(LYRA.name)
+        hades = live_persona(HADES.name)
+        for role, base in ((lyra, LYRA), (hades, HADES)):
+            column = QVBoxLayout()
+            column.setSpacing(4)
+            picker = QComboBox()
+            picker.setAccessibleName(f"{role.name.title()} Live voice")
+            picker.setToolTip(f"Suggested voices first, then all others. Default: {base.voice}")
+            picker.setFont(hud_font(10))
+            picker.setFixedHeight(32)
+            picker.setMaxVisibleItems(10)
+            picker.setStyleSheet(f"""
+                QComboBox {{ color: {C.TEXT}; background: #000d12; padding: 3px 6px;
+                              border: 1px solid {C.BORDER_B}; border-radius: 3px; combobox-popup: 0; }}
+                QComboBox:hover, QComboBox:focus {{ border-color: {C.PRI}; }}
+                QComboBox QAbstractItemView {{ background: #061017; color: {C.TEXT};
+                    selection-background-color: {C.PRI}; selection-color: #03080b; }}
+            """)
+            suggested = VOICE_SUGGESTIONS[role.name]
+            picker.addItems(suggested)
+            picker.insertSeparator(picker.count())
+            picker.addItems([v for v in LIVE_VOICES if v not in suggested])
+            picker.setCurrentText(role.voice)
+            label = _lbl(role.name, 8, True, color=C.TEXT_MED, align=Qt.AlignmentFlag.AlignLeft)
+            label.setBuddy(picker)
+            column.addWidget(label)
+            column.addWidget(picker)
+            voice_row.addLayout(column, 1)
+            self.voice_pickers[role.name] = picker
         lay.addLayout(voice_row)
-        self._refresh_voice_btns()
+        self.sir = QCheckBox("Use “sir” occasionally  ·  both assistants")
+        self.sir.setFont(hud_font(9))
+        self.sir.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
+        self.sir.setToolTip("Adds a courtesy instruction to Gemini chat and Live. No name is shared.")
+        self.sir.setChecked(lyra.use_sir)
+        lay.addWidget(self.sir)
 
         # ── UI colour — colour wheel ─────────────────────────────────────────
         lay.addSpacing(4)
@@ -378,11 +396,12 @@ class CustomizeOverlay(QWidget):
             }}
             QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
         """)
-        df_btn.clicked.connect(lambda: self._set_color(DEFAULT_UI_COLOR))
+        default_color = persona(assistant_name).accent
+        df_btn.clicked.connect(lambda: self._set_color(default_color))
         clr_hdr.addWidget(df_btn)
         lay.addLayout(clr_hdr)
 
-        self._initial_color = (ui_color or DEFAULT_UI_COLOR).strip().lower()
+        self._initial_color = (ui_color or default_color).strip().lower()
         self._sel_color     = self._initial_color
         self.on_preview     = None   # callable(hex) — live preview; MainWindow wires it
 
@@ -433,28 +452,6 @@ class CustomizeOverlay(QWidget):
         btn_row.addWidget(cancel_btn)
         lay.addLayout(btn_row)
 
-    # ── voice selection ──────────────────────────────────────────────────────
-    def _on_voice_pick(self, name: str):
-        self._sel_voice = name
-        self._refresh_voice_btns()
-
-    def _refresh_voice_btns(self):
-        """Highlight the selected voice pill; dim the rest."""
-        for name, b in self._voice_btns.items():
-            on = (name == self._sel_voice)
-            b.setChecked(on)
-            if on:
-                b.setStyleSheet(f"""
-                    QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
-                        border: 1px solid {C.PRI}; border-radius: 3px; }}
-                """)
-            else:
-                b.setStyleSheet(f"""
-                    QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                        border: 1px solid {C.BORDER}; border-radius: 3px; }}
-                    QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
-                """)
-
     # ── colour flow ──────────────────────────────────────────────────────────
     def _set_color(self, hx: str, update_wheel: bool = True, preview: bool = True):
         """Updates the selected colour; hex box + wheel stay in sync, theme is live-previewed."""
@@ -496,7 +493,16 @@ class CustomizeOverlay(QWidget):
     def _save(self):
         name = self._name_input.text().strip() or "LYRA"
         user = self._user_input.text().strip()
-        self.saved.emit(name, user, self._sel_color or DEFAULT_UI_COLOR, self._sel_voice)
+        from core.personas import persona
+        from memory.config_manager import update_config
+        from PyQt6.QtWidgets import QMessageBox
+        voices = {key: picker.currentText() for key, picker in self.voice_pickers.items()}
+        try:
+            update_config(live_voices=voices, address_as_sir=self.sir.isChecked())
+        except OSError:
+            QMessageBox.warning(self, "Live voices", "Could not save. Check local permissions and try again.")
+            return
+        self.saved.emit(name, user, self._sel_color or DEFAULT_UI_COLOR, voices[persona(name).name])
         self.hide()
 
 

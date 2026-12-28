@@ -6,6 +6,7 @@ import numpy as np
 from PyQt6.QtWidgets import QApplication
 from core.wake_word import WakeWordDetector, is_ready
 from core.lyra_transport import Problem
+from memory.config_manager import live_persona
 from gui.lyra_call import Call, validate_devices
 
 
@@ -83,7 +84,8 @@ class Wake(Call):
             else:
                 QApplication.alert(home)
                 home._input.setFocus()
-                home._file_hint.setText("Awake · mic off · F4 for Live")
+                greeting="Yes, sir?" if live_persona(home._assistant_name).use_sir else "Awake"
+                home._file_hint.setText(greeting+" · mic off · F4 for Live")
         elif kind=="end":
             self.end(data)
 

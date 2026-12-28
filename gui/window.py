@@ -1340,14 +1340,17 @@ class MainWindow(QMainWindow):
     def _refresh_identity_rows(self) -> None:
         """Engine and voice, read from config — on start and whenever they change."""
         try:
-            from memory.config_manager import get_provider_mode, get_voice
+            from memory.config_manager import get_provider_mode, live_persona
             mode = str(get_provider_mode() or "gemini")
             engine = "GEMINI LIVE" if mode == "gemini" else f"LOCAL {mode.upper()}"
-            voice = str(get_voice() or "--").upper()
+            voice = live_persona(self._assistant_name).voice.upper()
         except Exception:
             engine, voice = "GEMINI LIVE", "--"
         self._engine_label = engine
-        self._sub_lbl.setText(f"{APP_VERSION}  ·  VOICE / {voice}")
+        subtitle = f"{APP_VERSION}  ·  VOICE / {voice}"
+        if self._sub_lbl.fontMetrics().horizontalAdvance(subtitle) > self._sub_lbl.width():
+            subtitle = f"VOICE / {voice}"
+        self._sub_lbl.setText(subtitle)
         self._title_lbl.setAccessibleName(
             f"{self._assistant_name.title()} · {voice.title()} · Switch between Lyra and Hades")
         if hasattr(self, "_row_engine"):
@@ -2931,10 +2934,9 @@ class MainWindow(QMainWindow):
                 pass
         cw = self.centralWidget()
         ov = CustomizeOverlay(
-            cfg.get("assistant_name", "LYRA") or "LYRA",
+            self._assistant_name,
             cfg.get("user_name", ""),
-            cfg.get("ui_color", "") or DEFAULT_UI_COLOR,
-            cfg.get("voice_name", ""),
+            cfg.get("ui_color", ""),
             parent=cw,
         )
         ov.on_preview = self._preview_ui_color
