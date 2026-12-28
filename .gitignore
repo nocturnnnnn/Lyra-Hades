@@ -72,3 +72,22 @@ uploads/
 .env
 .env.*
 !.env.example
+
+# Local validation and personal state
+test_*.py
+*_test.py
+tests/
+.pytest_cache/
+.coverage*
+/memory/*
+!/memory/__init__.py
+!/memory/config_manager.py
+!/memory/memory_manager.py
+/private/
+/privacy/
+tokens/
+*.token
+token*.txt
+*credentials*.yaml
+*.p12
+*.pfx
