@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 # The program's name on disk and in file names (".jarvis_profiles", "jarvis_screenshot.png").
-APP_ID = "Jarvis"
+APP_ID = "LyraPrototype"
 LEGACY_APP_IDS: tuple[str, ...] = ()
 
 _SOURCE_ROOT = Path(__file__).resolve().parent.parent

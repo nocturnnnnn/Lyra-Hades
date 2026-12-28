@@ -2,6 +2,7 @@ import json
 import re
 from datetime import datetime
 from threading import Lock
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 import sys
 
@@ -54,22 +55,28 @@ def _empty_memory() -> dict:
         "notes":         {},
     }
 
-def load_memory() -> dict:
+def _read_memory() -> dict:
+    """Read under _lock. Never replace damaged data with an empty store on edit."""
+    if MEMORY_PATH.is_symlink():
+        raise OSError("Unsafe memory file.")
     if not MEMORY_PATH.exists():
         return _empty_memory()
+    try:
+        data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
+    except ValueError:
+        raise ValueError("Cannot read local memory. Check the file before editing.") from None
+    if not isinstance(data, dict):
+        raise ValueError("Invalid local memory.")
+    return _empty_memory() | data
+
+
+def load_memory() -> dict:
     with _lock:
         try:
-            data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                base = _empty_memory()
-                for key in base:
-                    if key not in data:
-                        data[key] = {}
-                return data
+            return _read_memory()
+        except (OSError, ValueError):
             return _empty_memory()
-        except Exception as e:
-            print(f"[Memory] ⚠️ Load error: {e}")
-            return _empty_memory()
+
 
 def _all_entries(memory: dict) -> list[tuple]:
     entries = []
@@ -165,10 +172,13 @@ def update_memory(memory_update: dict) -> dict:
         print(f"[Memory] 💾 Saved: {list(memory_update.keys())}")
     return memory
 
-def _entry_value(entry) -> str:
+def _entry_value(entry, *, local=False) -> str:
     """Accept both the {'value': ..., 'updated': ...} shape and a bare string,
     because early versions of the store wrote plain strings."""
     if isinstance(entry, dict):
+        # The legacy prompt builder and recall tool have no per-request review.
+        if not local and entry.get("origin") == "lyra-ui":
+            return ""
         return str(entry.get("value", "") or "").strip()
     return str(entry or "").strip()
 
@@ -380,26 +390,122 @@ def search_memory(query: str, limit: int = 8) -> str:
     return head + "\n" + "\n".join(lines) + more
 
 
-def all_entries_for_ui() -> list[dict]:
-    """Flat list for the memory panel: what JARVIS knows, and when it learned it.
-    Sorted newest first so the panel opens on what changed most recently."""
-    memory = load_memory()
+# Plaintext notes are not a credential vault. This is a conservative guard
+# against common accidental pastes, not a guarantee that all secrets are detected.
+_SENSITIVE = re.compile(
+    r"\b(?:pass(?:word|phrase|wd)|secret|(?:api|private|access|auth)[ _-]?key|"
+    r"(?:api|access|auth|refresh|session)?[ _-]?token|bearer|credentials?|authorization|"
+    r"recovery[ _-]?code|seed[ _-]?phrase)\b"
+    r"|(?:AIza|sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{8,}"
+    r"|[A-Za-z0-9_+/=-]{32,}|://[^/\s]+:[^/\s]+@",
+    re.IGNORECASE,
+)
+
+
+def _sensitive_fact(key: str, value: str) -> bool:
+    text = key + " " + value
+    return bool(_SENSITIVE.search(text) or _SENSITIVE.search(text.replace("_", " ")))
+
+
+def _valid_fact(category: str, key: str, value: str) -> bool:
+    if category == "identity":
+        if key != "name" or not re.fullmatch(r"[\w.'’ -]{1,60}", value):
+            return False
+    elif category not in ("preferences", "notes"):
+        return False
+    return (bool(re.fullmatch(r"[\w.'’ -]{1,60}", key))
+            and 0 < len(value) <= MAX_VALUE_LENGTH and value.isprintable()
+            and not _sensitive_fact(key, value))
+
+
+def _write_fact(category: str, key: str, entry: dict | None, replace: bool) -> None:
+    """Update one record atomically, retaining sessions and other local data."""
+    with _lock:
+        memory = _read_memory()
+        items = memory.get(category)
+        if not isinstance(items, dict):
+            raise ValueError("Cannot edit this category.")
+        if not replace and any(k.casefold() == key.casefold() for k in items):
+            raise ValueError("This label exists. Edit or forget the old entry first.")
+        if replace and key not in items:
+            raise ValueError("This fact no longer exists. Reopen Memory.")
+        if replace and entry is not None:
+            old = items[key]
+            if not isinstance(old, dict) or old.get("origin") != "lyra-ui":
+                raise ValueError("Only facts saved here can be edited.")
+        if entry is None:
+            del items[key]
+        else:
+            items[key] = entry
+            if len(json.dumps(memory, ensure_ascii=False)) > MEMORY_MAX_CHARS:
+                raise ValueError("Memory is full. Review existing facts first.")
+
+        MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        stream = NamedTemporaryFile(mode="w", encoding="utf-8", dir=MEMORY_PATH.parent,
+                                    suffix=".json.tmp", delete=False)
+        tmp = Path(stream.name)
+        try:
+            with stream:
+                json.dump(memory, stream, indent=2, ensure_ascii=False)
+            tmp.replace(MEMORY_PATH)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def save_confirmed_fact(category: str, key: str, value: str, *, replace=False) -> None:
+    """Only the local Memory editor may mark a fact for later context review."""
+    key, value = key.strip(), value.strip()
+    if not _valid_fact(category, key, value):
+        raise ValueError("Use a short label or name (60 characters) and one line of "
+                         "text (380 characters). Keep credentials out of memory.")
+    now = datetime.now()
+    _write_fact(category, key, {
+        "value": value, "updated": now.date().isoformat(), "origin": "lyra-ui",
+        "saved_at": now.isoformat(timespec="microseconds"),
+    }, replace)
+
+
+def all_entries_for_ui(*, strict=False) -> list[dict]:
+    """Show storage errors in the panel, but fail closed during retrieval."""
+    if strict:
+        with _lock:
+            memory = _read_memory()
+    else:
+        memory = load_memory()
     rows = []
-    for cat, items in memory.items():
+    for cat in _empty_memory():
+        items = memory.get(cat)
         if not isinstance(items, dict):
             continue
         for key, entry in items.items():
-            val = _entry_value(entry)
+            val = _entry_value(entry, local=True)
             if not val:
                 continue
+            hidden = _sensitive_fact(key, val)
+            meta = entry if isinstance(entry, dict) else {}
+            date = str(meta.get("updated", ""))
             rows.append({
-                "category": cat,
-                "key":      key,
-                "value":    val,
-                "updated":  (entry.get("updated", "") if isinstance(entry, dict) else ""),
+                "category": cat, "key": key, "value": "" if hidden else val,
+                "updated": date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) else "",
+                "_saved_at": str(meta.get("saved_at", "")),
+                "hidden": hidden,
+                "confirmed": (meta.get("origin") == "lyra-ui" and not hidden
+                              and isinstance(meta.get("value"), str)
+                              and _valid_fact(cat, key, val)),
             })
-    rows.sort(key=lambda r: (r["updated"] or "0000-00-00"), reverse=True)
+    # Day-only legacy dates are still valid. Within a day show the latest
+    # save first, including edits to older preferences and facts.
+    rows.sort(key=lambda r: (r["updated"], r["_saved_at"]), reverse=True)
+    for row in rows:
+        del row["_saved_at"]
     return rows
+
+
+def confirmed_facts() -> list[dict]:
+    """Local candidates only. Selection and sharing need a separate review."""
+    return [{k: row[k] for k in ("category", "key", "value", "updated")}
+            for row in all_entries_for_ui() if row["confirmed"]]
+
 
 def remember(key: str, value: str, category: str = "notes") -> str:
     valid = {"identity", "preferences", "projects", "relationships", "wishes", "notes"}
@@ -410,14 +516,11 @@ def remember(key: str, value: str, category: str = "notes") -> str:
 
 
 def forget(key: str, category: str = "notes") -> str:
-    memory = load_memory()
-    cat    = memory.get(category, {})
-    if key in cat:
-        del cat[key]
-        memory[category] = cat
-        save_memory(memory)
-        return f"Forgotten: {category}/{key}"
-    return f"Not found: {category}/{key}"
+    try:
+        _write_fact(category, key, None, replace=True)
+    except ValueError:
+        return f"Not found: {category}/{key}"
+    return f"Forgotten: {category}/{key}"
 
 
 forget_memory = forget

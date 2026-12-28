@@ -167,9 +167,15 @@ def apply_ui_accent(accent_hex: str) -> bool:
         h, s, v = _hsv(hex0)
         if grey:
             s *= 0.15
+        elif acc_s < 0.65:
+            # Pale moonlight accents should retain their softer saturation,
+            # not be forced back to the original neon hue.
+            s *= acc_s
         r, g, b = colorsys.hsv_to_rgb((h + dh) % 1.0, s, v)
         setattr(C, key, "#{:02x}{:02x}{:02x}".format(
             int(r * 255 + 0.5), int(g * 255 + 0.5), int(b * 255 + 0.5)))
+    # Preserve the selected accent itself, including Hades' restrained crimson.
+    C.PRI = accent_hex
     return True
 
 

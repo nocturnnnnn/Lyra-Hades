@@ -1,0 +1,456 @@
+"""Explicit, visible PipeWire call. Audio stays in bounded in-memory queues."""
+import asyncio
+from collections import deque
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+from threading import Event
+from time import monotonic
+
+from PyQt6.QtCore import QObject,QProcess,QTimer
+from gui.lyra_workers import bridge
+from PyQt6.QtWidgets import QDialog,QComboBox,QFormLayout,QDialogButtonBox,QLabel
+from core import lyra_transport as api
+from core.lyra_audio import Duplex, speaker_pcm
+from memory import config_manager as config
+
+
+def devices():
+    rows={"Audio/Source":{}, "Audio/Sink":{}}
+    result=subprocess.run(["/usr/bin/pw-dump"],capture_output=True,timeout=2,check=True)
+    for item in json.loads(result.stdout):
+        props=item.get("info",{}).get("props",{})
+        kind=props.get("media.class")
+        name=props.get("node.name")
+        if kind in rows and name and item.get("type")=="PipeWire:Interface:Node":
+            rows[kind][name]=props.get("node.description") or name
+    return rows
+
+
+def validate_devices(targets):
+    try:
+        rows=devices()
+    except Exception:
+        raise api.Problem("Cannot query PipeWire. Check the desktop audio service.") from None
+    for target,kind,label in zip(targets,("Audio/Source","Audio/Sink"),("Microphone","Speaker")):
+        if not rows[kind] or (target and target not in rows[kind]):
+            raise api.Problem(label+" unavailable. Choose a current device in Audio devices.")
+
+
+def pcm_command(record,target):
+    opts=["--raw","--format=s16","--channels=1","--rate="+("16000" if record else "24000")]
+    opts.append("--latency=40ms")
+    if target:
+        # Never let a disconnected headset silently move to another device.
+        opts.extend(["--target="+target,"--properties={ node.dont-fallback = true node.dont-reconnect = true }"])
+    return ("/usr/bin/pw-record" if record else "/usr/bin/pw-play"),opts+["-"]
+
+
+def audio_error(stderr):
+    # Never put raw native diagnostics (paths, node names, arbitrary data) in the HUD.
+    for token,message in ((b"filename or -","missing stream argument"),
+            (b"permission denied","permission denied"),(b"not permitted","permission denied"),
+            (b"no such file","device or service missing"),(b"no target","device disconnected"),
+            (b"not found","device or service missing"),(b"busy","device busy"),
+            (b"connection refused","PipeWire offline"),(b"broken pipe","stream disconnected"),
+            (b"invalid argument","unsupported audio configuration"),
+            (b"unknown option","unsupported PipeWire option")):
+        if token in stderr.lower():
+            return message
+    return "stream closed unexpectedly"
+
+
+def choose_devices(window):
+    try:
+        rows=devices()
+    except Exception:
+        window._log.append_log("SYS: PipeWire unavailable. Check the desktop audio service.")
+        return
+    dialog=QDialog(window)
+    dialog.setWindowTitle("Audio devices")
+    form=QFormLayout(dialog)
+    form.addRow(QLabel("Local PipeWire devices · no recording during selection"))
+    boxes=[]
+    for label,kind,current in (("Microphone","Audio/Source",config.get_input_device()),
+                               ("Speaker","Audio/Sink",config.get_output_device())):
+        box=QComboBox()
+        box.addItem("System default","")
+        for name,description in rows[kind].items():
+            box.addItem(description,name)
+        if current and box.findData(current)<0:
+            box.addItem("Unavailable · choose another device",current)
+        box.setCurrentIndex(max(0,box.findData(current)))
+        form.addRow(label,box)
+        boxes.append(box)
+    buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    form.addRow(buttons)
+    if dialog.exec():
+        config.update_config(input_device=boxes[0].currentData(),output_device=boxes[1].currentData())
+        window._log.append_log("SYS: Audio devices saved for the next call.")
+
+
+def allowed():
+    try:
+        path=Path(os.environ["XDG_RUNTIME_DIR"])/"hypr"/os.environ["HYPRLAND_INSTANCE_SIGNATURE"]/".socket.sock"
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(.05)
+            s.connect(str(path))
+            s.sendall(b"j/locked")
+            if json.loads(s.recv(512)).get("locked") is not False:
+                return False
+        for sensor in Path("/sys/class/hwmon").glob("hwmon*"):
+            if (sensor/"name").read_text().strip()=="k10temp":
+                return 0<int((sensor/"temp1_input").read_text())<88000
+    except (OSError,KeyError,ValueError,AttributeError):
+        pass
+    return False
+
+
+async def _cancellable_stream(grant,mic,box):
+    # Even setup and websocket connect can be awaiting I/O when the user
+    # hangs up. Cancel from inside the worker loop; Qt never touches asyncio.
+    task=asyncio.create_task(api.stream(grant,mic,box.post,box.stop))
+    try:
+        while not task.done() and not box.stop.is_set():
+            await asyncio.wait((task,),timeout=.04)
+        if task.done():
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
+
+class Call(QObject):
+
+    def __init__(self,window,grant):
+        super().__init__(window)
+        self.window=window
+        self.grant=grant
+        self.expires=grant.expires if grant else monotonic()+900
+        self.done=Event()
+        self.duplex=Duplex()
+        self.speaking=False
+        self.remote_interrupts=0
+        self.unmatched=0
+        self.meter=QTimer(self)
+        self.meter.timeout.connect(self.tick)
+        self.mic=deque(maxlen=20)
+        self.rec=self.player=None
+        self.skip=False
+        self.reply_open=False
+        self.caption=""
+        self.targets=(config.get_input_device(),config.get_output_device())
+        self.partial=b""
+        self.input_tail=b""
+        self.output=bytearray()
+        self.gain=None
+        self.feed=QTimer(self)
+        self.feed.setInterval(20)
+        self.feed.timeout.connect(self._play)
+        self.capturing=False
+        self.warmup=QTimer(self)
+        self.warmup.setSingleShot(True)
+        self.warmup.timeout.connect(self.no_input)
+        self.guard=QTimer(self)
+        self.guard.timeout.connect(self.check)
+        self.job=None
+        self.phase="idle"
+
+    def current(self):
+        return not self.done.is_set() and self.window.call is self
+
+    def begin(self):
+        if self.phase!="idle" or not self.current():
+            return False
+        self.phase="connecting"
+        self.check()
+        return self.current()
+
+    def check(self):
+        if not self.current():
+            return
+        if monotonic()>=self.expires:
+            self.end("15-minute session expired. Press F4 to start a new call.")
+            return
+        if (not self.window.isVisible() or self.window.isMinimized() or
+                not allowed()):
+            self.end("Call stopped · check lock, visibility, temperature and session limit.")
+
+    def start(self):
+        if not self.begin():
+            return
+        if not self.grant:
+            self.end("No Live session authorized.")
+            return
+        self.guard.start(180)
+        self.window._log.append_log("SYS: Connecting · microphone off · F4 cancels")
+        grant,targets,mic=self.grant,self.targets,self.mic
+        def run(box):
+            reason="Gemini Live ended."
+            try:
+                validate_devices(targets)
+                if not box.stop.is_set():
+                    asyncio.run(_cancellable_stream(grant,mic,box))
+            except api.Problem as e:
+                reason=str(e)
+            except Exception:
+                reason="Live connection failed. Test connection again."
+            finally:
+                box.post("end",reason)
+        self.job=bridge().submit("Live",run,self.handle,self.done)
+
+    def device(self,record):
+        p=QProcess(self)
+        p.diagnostic=b""
+        command,opts=pcm_command(record,self.targets[0 if record else 1])
+        p.connections=[]
+        def bind(signal,slot):
+            p.connections.append((signal,signal.connect(slot)))
+        bind(p.readyReadStandardError,lambda: self.diagnostic(p))
+        bind(p.errorOccurred,lambda error: self.process_error(p,error))
+        bind(p.finished,lambda code,status: self.failed(p,code))
+        if record:
+            self.rec=p
+            self.warmup.start(4000)
+            self.window._file_hint.setText("Opening microphone · F4 cancels")
+            self.phase="opening"
+            bind(p.readyReadStandardOutput,self.capture)
+        else:
+            self.player=p
+        p.start(command,opts)
+        return p
+
+    def diagnostic(self,p):
+        if p is self.rec or p is self.player:
+            tail=bytes(p.readAllStandardError())[-1024:]
+            p.diagnostic=(p.diagnostic+tail)[-1024:]
+
+    def no_input(self):
+        if not self.capturing and not self.done.is_set():
+            self.end("No microphone samples received. Check Audio devices and PipeWire routing.")
+
+    def process_error(self,p,error):
+        if error==QProcess.ProcessError.FailedToStart:
+            self.failed(p,None)
+        elif error in (QProcess.ProcessError.ReadError,QProcess.ProcessError.WriteError):
+            self.failed(p,None,"stream I/O error")
+        # A crashed child also emits finished, with its exit code.
+
+    def failed(self,p,code,detail="could not start PipeWire client"):
+        if self.done.is_set() or (p is not self.rec and p is not self.player):
+            return
+        self.diagnostic(p)
+        which="Microphone" if p is self.rec else "Speaker"
+        if code is not None:
+            detail=f"{audio_error(p.diagnostic)} (exit {code})"
+        self.end(f"{which} · {detail}. Check Audio devices.")
+
+    def capture(self):
+        if not self.rec or not self.current():
+            return
+        data=self.partial+bytes(self.rec.readAllStandardOutput())
+        size=len(data) & ~1
+        self.partial=data[size:]
+        if not size:
+            return
+        if not self.capturing:
+            self.check()
+            if self.done.is_set():
+                return
+            self.phase="active"
+            self.capturing=True
+            self.warmup.stop()
+            self.meter.start(33)
+            self.on_listening()
+        self.samples(data[:size])
+
+    def on_listening(self):
+        self.window._set_muted(False)
+        extra=" · reply excerpts on" if self.grant.voice_notes else ""
+        self.window._file_hint.setText("Gemini Live · mic on"+extra+" · F4 ends call")
+        self.window._mute_btn.set_look("mic","END CALL","GREEN")
+
+    def samples(self,data):
+        now=monotonic()
+        # PipeWire can split one sound into arbitrarily small packets. Keep
+        # a fixed 20 ms analysis window around playback and its acoustic tail.
+        # Outside playback retain the direct path, including the first sample.
+        filtering=now < self.duplex.end + .24
+        data=self.input_tail+data
+        self.input_tail=b""
+        step=640 if filtering else 1280
+        data=data[-step*self.mic.maxlen:]
+        end=len(data)
+        if filtering:
+            end-=end%step
+            self.input_tail=data[end:]
+        for i in range(0,end,step):
+            part=data[i:i+step]
+            at=now-(len(data)-i-len(part))/32000
+            self.mic.append(self.duplex.filter_input(part,at))
+            # Gemini handles interruptions during generation. Its turn may
+            # already be over while a reply is still playing on the laptop.
+            if self.speaking and not self.reply_open and self.duplex.near_speech>=.08:
+                self.interrupt()
+
+    def _play(self):
+        if not self.current() or not self.player or not self.output:
+            self.feed.stop()
+            return
+        now=monotonic()
+        # Keep most queued PCM here, not in the PipeWire stdin buffer. This
+        # makes gain changes effective mid-answer and Esc drops unsent sound.
+        lead=max(0., self.duplex.end-now-self.duplex.LATENCY)
+        target=.10 if lead else .20
+        size=min(len(self.output), max(0,int((target-lead)*24000))*2)
+        if size and (size>=960 or size==len(self.output)):
+            volume=getattr(self.window,"voice_volume",55)
+            if type(volume) is not int or not 0<=volume<=100:
+                volume=55
+            data=speaker_pcm(bytes(self.output[:size]),volume,self.gain)
+            del self.output[:size]
+            self.gain=volume
+            if not self.duplex.enqueue(data,now):
+                self.end("Playback backlog. Call stopped.")
+                return
+            if self.player.write(data)!=len(data):
+                self.end("Speaker write failed. Check Audio devices.")
+                return
+            if not self.current():
+                return
+            if not self.speaking:
+                self.speaking=True
+                self.duplex.near_speech=0.
+                self.window._apply_state("SPEAKING")
+        if not self.output:
+            self.feed.stop()
+        elif not self.feed.isActive():
+            self.feed.start()
+
+    def _levels(self,mic,out):
+        self.window.hud.set_audio_levels(mic,out)
+
+    def tick(self):
+        if not self.current():
+            return
+        now=monotonic()
+        self._levels(*self.duplex.levels(now))
+        if self.speaking and not self.duplex.playing(now):
+            if self.output or (self.player and self.player.bytesToWrite()):
+                return
+            # Keep the speaking state through short gaps between audio packets.
+            if self.reply_open and now < self.duplex.end+.38:
+                return
+            self.speaking=False
+            if self.capturing:
+                self.window._apply_state("LISTENING")
+
+    def interrupt(self):
+        if not self.current():
+            return
+        if self.phase=="connecting":
+            self.end("Connection cancelled.")
+            return
+        # A completed turn can still have buffered playback. Dropping that
+        # audio must not discard the first response to the next question.
+        self.skip=self.reply_open
+        self.caption=""
+        self.kill("player")
+        self.speaking=False
+        self.duplex.reset()
+        self._levels(0.,0.)
+        self.window._apply_state("LISTENING" if self.capturing else "MUTED")
+
+    def handle(self,kind,data):
+        if not self.current():
+            return
+        if kind=="ready":
+            self.check()
+            if self.current() and not self.rec:
+                self.device(True)
+        elif kind=="caption" and self.grant.voice_notes and not self.skip:
+            self.reply_open=True
+            self.caption=(self.caption+data)[:1200]
+        elif kind=="audio" and not self.skip:
+            self.reply_open=True
+            if not self.player:
+                self.device(False)
+            if not self.current():
+                return
+            ahead=max(0.,self.duplex.end-monotonic()-self.duplex.LATENCY)
+            pending=max(self.player.bytesToWrite(),int(ahead*48000))
+            if pending+len(self.output)+len(data)>480000:
+                self.end("Playback backlog. Call stopped.")
+                return
+            self.output.extend(data)
+            self._play()
+        elif kind=="interrupt":
+            self.remote_interrupts+=1
+            if monotonic()-self.duplex.last_voice > .7:
+                self.unmatched+=1
+            self.interrupt()
+            self.reply_open=False
+            self.skip=False
+        elif kind=="turn":
+            self.reply_open=False
+            if self.grant.voice_notes and self.caption.strip() and not self.skip:
+                self.window.recent.add(self.grant.role,self.caption.strip())
+            self.caption=""
+            self.skip=False
+            if self.capturing and not self.speaking:
+                self.window._apply_state("LISTENING")
+        elif kind=="end":
+            self.end(data)
+
+    def kill(self,attr):
+        if attr=="player":
+            self.feed.stop()
+            self.output.clear()
+            self.gain=None
+        p=getattr(self,attr)
+        setattr(self,attr,None)
+        if p:
+            for signal,connection in p.connections:
+                signal.disconnect(connection)
+            p.connections.clear()
+            bridge().retire(p)
+
+    def end(self,reason="Call ended."):
+        # Transport cancellation can precede local cleanup on application quit.
+        if self.phase=="ended":
+            return
+        active=self.window.call is self
+        self.phase="ended"
+        if self.job:
+            self.job.cancel()
+        self.done.set()
+        self.caption=""
+        self.guard.stop()
+        self.meter.stop()
+        self.duplex.reset()
+        self.warmup.stop()
+        self.capturing=False
+        self.speaking=False
+        self.partial=b""
+        self.input_tail=b""
+        self.kill("rec")
+        self.kill("player")
+        self.mic.clear()
+        self.deleteLater()
+        if not active:
+            return
+        self.window.call=None
+        self.window._set_muted(True)
+        self._levels(0.,0.)
+        self.window._log.append_log("SYS: "+reason+" Mic off.")
+        if self.remote_interrupts or self.duplex.echo_blocks or self.duplex.noise_blocks:
+            self.window._log.append_log(
+                f"SYS: Audio · server interruptions {self.remote_interrupts}, "
+                f"without recent strong input {self.unmatched}, "
+                f"likely echo blocks filtered {self.duplex.echo_blocks}, noise blocks {self.duplex.noise_blocks}.")
+        self.window.ready_hint()

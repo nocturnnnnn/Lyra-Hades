@@ -17,7 +17,7 @@ from pathlib import Path
 import psutil
 
 from PyQt6.QtCore import (
-    QEasingCurve, QLineF, QMimeData, QObject, QParallelAnimationGroup, QPointF,
+    QEasingCurve, QFileSystemWatcher, QLineF, QMimeData, QObject, QParallelAnimationGroup, QPointF,
     QPoint, QPropertyAnimation, QRect, QRectF, QSize, QSizeF, Qt, QTimer,
     QUrl, pyqtSignal,
 )
@@ -27,7 +27,7 @@ from PyQt6.QtGui import (
     QPen, QPixmap, QRadialGradient, QShortcut,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QApplication, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter,
     QGraphicsScene, QGraphicsView, QGraphicsPixmapItem,
     QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar, QSlider,
@@ -288,7 +288,7 @@ class CustomizeOverlay(QWidget):
     saved = pyqtSignal(str, str, str, str)   # assistant_name, user_name, ui_color, voice
     _OW, _OH = 400, 588
 
-    def __init__(self, assistant_name="JARVIS", user_name="",
+    def __init__(self, assistant_name="LYRA", user_name="",
                  ui_color=DEFAULT_UI_COLOR, voice="", parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -494,7 +494,7 @@ class CustomizeOverlay(QWidget):
         self.hide()
 
     def _save(self):
-        name = self._name_input.text().strip() or "JARVIS"
+        name = self._name_input.text().strip() or "LYRA"
         user = self._user_input.text().strip()
         self.saved.emit(name, user, self._sel_color or DEFAULT_UI_COLOR, self._sel_voice)
         self.hide()
@@ -1105,13 +1105,84 @@ class AudioDeviceOverlay(_HudOverlay):
             self.picked.emit()
 
 
-class MemoryOverlay(_HudOverlay):
-    """Everything JARVIS has stored about you, and when it learned it.
+class _FactEditor(QDialog):
+    """Local-only editor. The save button confirms this single entry."""
+    def __init__(self, parent, row=None):
+        super().__init__(parent)
+        self.editing = row is not None
+        self.setWindowTitle("Edit local memory" if self.editing else "Add local memory")
+        self.setMinimumWidth(430)
+        self.setStyleSheet(f"""
+            QDialog {{ background: {C.BG}; }}
+            QLabel {{ color: {C.TEXT}; }}
+            QComboBox, QLineEdit, QPushButton {{
+                background: {C.BAR_BG}; color: {C.TEXT};
+                border: 1px solid {C.BORDER}; padding: 7px; }}
+            QComboBox:focus, QLineEdit:focus, QPushButton:focus, QPushButton:hover {{
+                border-color: {C.PRI}; }}
+            QComboBox QAbstractItemView {{ color: {C.WHITE}; background: {C.PANEL};
+                selection-color: {C.WHITE}; selection-background-color: {C.BORDER_B}; }}
+        """)
+        box = QVBoxLayout(self)
+        self.form = QFormLayout()
+        self.kind = QComboBox()
+        self.kind.addItem("Preference", "preferences")
+        self.kind.addItem("Fact", "notes")
+        self.kind.addItem("My preferred name", "identity")
+        self.key = QLineEdit()
+        self.key.setPlaceholderText("e.g. Reply style")
+        self.value = QLineEdit()
+        self.value.setPlaceholderText("e.g. Keep everyday answers brief")
+        self.form.addRow("Type", self.kind)
+        self.form.addRow("Label", self.key)
+        self.form.addRow("Remember", self.value)
+        box.addLayout(self.form)
+        if row:
+            self.kind.setCurrentIndex(self.kind.findData(row["category"]))
+            self.kind.setEnabled(False)
+            self.key.setText(row["key"])
+            self.key.setReadOnly(True)
+            self.value.setText(row["value"])
+        self.kind.currentIndexChanged.connect(self._kind_changed)
+        self._kind_changed()
+        self.note = QLabel("Stored in plain text on this device. Never enter secrets. "
+                           "Sharing with Gemini requires separate review.")
+        self.note.setTextFormat(Qt.TextFormat.PlainText)
+        self.note.setWordWrap(True)
+        box.addWidget(self.note)
+        buttons = QHBoxLayout()
+        cancel = QPushButton("Cancel")
+        self.save = QPushButton("Save changes" if self.editing else "Save locally")
+        for button in (cancel, self.save):
+            button.setAutoDefault(False)
+            buttons.addWidget(button)
+        cancel.clicked.connect(self.reject)
+        self.save.clicked.connect(self._save)
+        box.addLayout(buttons)
+        (self.value if row else self.key).setFocus()
 
-    Memory used to be a 2200-character store that deleted its oldest entries
-    when full and mentioned it only on stdout. The cap is gone; this panel is
-    the other half of that change — a memory you cannot inspect is a memory you
-    cannot trust, and 'delete' has to be something the person can do."""
+    def _kind_changed(self):
+        name = self.kind.currentData() == "identity"
+        self.form.setRowVisible(self.key, not name)
+        self.value.setPlaceholderText("Your name or nickname" if name else
+                                     "e.g. Keep everyday answers brief")
+
+    def _save(self):
+        from memory.memory_manager import save_confirmed_fact
+        category = self.kind.currentData()
+        key = "name" if category == "identity" else self.key.text()
+        try:
+            save_confirmed_fact(category, key, self.value.text(), replace=self.editing)
+        except (ValueError, OSError) as e:
+            self.note.setText(str(e) if type(e) is ValueError else
+                              "Could not save. Check the local memory file and permissions.")
+            self.note.setStyleSheet(f"color: {C.RED};")
+            return
+        self.accept()
+
+
+class MemoryOverlay(_HudOverlay):
+    """Shared local profile for Lyra and Hades. No calls or synchronization."""
 
     _OW = 520
 
@@ -1120,7 +1191,7 @@ class MemoryOverlay(_HudOverlay):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             MemoryOverlay {{
-                background: rgba(0, 6, 10, 246);
+                background: {C.BG};
                 border: 1px solid {C.BORDER_B};
                 border-radius: 0px;
             }}
@@ -1130,7 +1201,39 @@ class MemoryOverlay(_HudOverlay):
         self._lay = QVBoxLayout(self)
         self._lay.setContentsMargins(20, 16, 20, 16)
         self._lay.setSpacing(5)
+        # Atomic saves replace the file, so watch its containing directory
+        # only while the panel is visible, including the first save from chat.
+        from memory.memory_manager import MEMORY_PATH
+        self._path = MEMORY_PATH
+        self._watch = QFileSystemWatcher(self)
+        self._watch.directoryChanged.connect(self._refresh)
+        # Rebuilding can outlive the panel by one event-loop turn. Own the
+        # timer here so destruction also cancels the deferred layout pass.
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.timeout.connect(self._settle_current)
         self._rebuild()
+
+    def _revision(self):
+        try:
+            info = self._path.stat(follow_symlinks=False)
+            return info.st_ino, info.st_mtime_ns, info.st_size
+        except OSError:
+            return None
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._watch.addPath(str(self._path.parent))
+        self._refresh()
+
+    def hideEvent(self, event):
+        if self._watch.directories():
+            self._watch.removePaths(self._watch.directories())
+        super().hideEvent(event)
+
+    def _refresh(self):
+        if self.isVisible() and self._loaded != self._revision():
+            self._rebuild()
 
     def _clear_layout(self):
         """Take every item out of the layout and detach it from the widget tree
@@ -1189,8 +1292,12 @@ class MemoryOverlay(_HudOverlay):
         if p is None:
             self.update()
             return
-        self.move(max(0, (p.width()  - self.width())  // 2),
-                  max(0, (p.height() - self.height()) // 2))
+        if hasattr(p.window(), "_fit_popup"):
+            self._want = (self.width(), self.height())
+            p.window()._fit_popup(self)
+        else:
+            self.move(max(0, (p.width() - self.width()) // 2),
+                      max(0, (p.height() - self.height()) // 2))
         p.update(before.united(self.geometry()))
         self.update()
 
@@ -1200,7 +1307,7 @@ class MemoryOverlay(_HudOverlay):
 
         from memory.memory_manager import all_entries_for_ui
 
-        hdr = QLabel("🧠  WHAT JARVIS REMEMBERS")
+        hdr = QLabel("🧠  LOCAL MEMORY")
         hdr.setFont(hud_font(12, QFont.Weight.Bold))
         hdr.setStyleSheet(f"color: {C.PRI}; background: transparent;")
         self._lay.addWidget(hdr)
@@ -1209,96 +1316,152 @@ class MemoryOverlay(_HudOverlay):
         sep.setStyleSheet(f"color: {C.BORDER}; margin: 2px 0;")
         self._lay.addWidget(sep)
 
-        rows = all_entries_for_ui()
+        self._loaded = self._revision()
+        try:
+            rows = all_entries_for_ui(strict=True)
+            readable = True
+        except (OSError, ValueError):
+            rows = []
+            readable = False
 
-        cap = QLabel(f"{len(rows)} stored facts — newest first. "
-                     f"Nothing here is sent anywhere; it lives in "
-                     f"memory/long_term.json on this machine.")
+        summary = (f"{len(rows)} saved locally for Lyra and Hades · newest first" if readable
+                   else "Cannot read memory/long_term.json. No changes were made.")
+        cap = QLabel(summary + "\nPlain text on this device. Review context before sharing with Gemini.")
         cap.setWordWrap(True)
-        cap.setFont(hud_font(7))
-        cap.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        cap.setFont(hud_font(8))
+        cap.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
         self._lay.addWidget(cap)
 
         if not rows:
-            empty = QLabel("Nothing stored yet.")
+            empty = QLabel("Add your preferred name, a preference or a fact." if readable else
+                           "Check the file and its permissions, then reopen Memory.")
             empty.setFont(hud_font(9))
             empty.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
             self._lay.addWidget(empty)
         else:
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
-            scroll.setFixedHeight(min(420, 34 * len(rows) + 10))
+            scroll.setMinimumHeight(92)
+            scroll.setMaximumHeight(380)
             scroll.setStyleSheet(
                 f"QScrollArea {{ border: 1px solid {C.BORDER}; border-radius: 3px; "
-                f"background: transparent; }}"
+                f"background: {C.PANEL}; }}" + scroll_css()
             )
             inner = QWidget()
-            ilay  = QVBoxLayout(inner)
-            ilay.setContentsMargins(6, 6, 6, 6)
-            ilay.setSpacing(3)
+            # QScrollArea auto-fills the *content widget* using the desktop
+            # palette. Without an explicit background, moonlight text can be
+            # painted on white even when the rest of the HUD is dark.
+            inner.setObjectName("memoryRows")
+            inner.setStyleSheet(f"#memoryRows {{ background: {C.PANEL}; }}")
+            ilay = QVBoxLayout(inner)
+            ilay.setContentsMargins(6, 4, 6, 4)
+            ilay.setSpacing(0)
 
             for r in rows:
-                line = QHBoxLayout(); line.setSpacing(6)
-                txt = QLabel(f"<b>{r['key'].replace('_', ' ')}</b> "
-                             f"<span style='color:{C.TEXT_MED}'>— {r['value']}</span>")
-                txt.setWordWrap(True)
-                txt.setFont(hud_font(8))
-                txt.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
-                line.addWidget(txt, 1)
-
-                meta = QLabel(f"{r['category'][:4]} · {r['updated'] or '—'}")
-                meta.setFont(hud_font(7))
-                meta.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+                holder = QWidget()
+                entry = QVBoxLayout(holder)
+                entry.setContentsMargins(6, 6, 6, 8)
+                entry.setSpacing(2)
+                line = QHBoxLayout()
+                line.setSpacing(6)
+                name = ("My preferred name" if (r["category"], r["key"]) == ("identity", "name")
+                        else r["key"].replace("_", " "))
+                title = QLabel()
+                title.setTextFormat(Qt.TextFormat.PlainText)
+                title.setText("Sensitive entry hidden" if r["hidden"] else name)
+                title.setFont(hud_font(9, QFont.Weight.DemiBold))
+                title.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
+                title.setWordWrap(True)
+                line.addWidget(title, 1)
+                badge = {"identity": "Name", "preferences": "Preference", "notes": "Fact"}
+                kind = badge.get(r["category"], "Local") if r["confirmed"] else "Local"
+                meta = QLabel(f"{kind} · {r['updated']}" if r["updated"] else kind)
+                meta.setFont(hud_font(8))
+                meta.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
                 line.addWidget(meta)
 
-                rm = QPushButton("✕")
-                rm.setFixedSize(20, 20)
-                rm.setFont(hud_font(8, QFont.Weight.Bold))
-                rm.setCursor(Qt.CursorShape.PointingHandCursor)
-                rm.setToolTip("Forget this")
-                rm.setStyleSheet(f"""
-                    QPushButton {{ background: transparent; color: {C.TEXT_DIM};
-                        border: 1px solid {C.BORDER}; border-radius: 3px; }}
-                    QPushButton:hover {{ color: {C.RED}; border-color: {C.RED}; }}
-                """)
+                if r["confirmed"]:
+                    edit = self._button("Edit")
+                    edit.clicked.connect(lambda _=False, row=r: self._edit(row))
+                    line.addWidget(edit)
+                rm = self._button("Forget")
+                rm.setToolTip("Remove this fact from local memory")
                 rm.clicked.connect(
                     lambda _=False, c=r["category"], k=r["key"]: self._forget(c, k))
                 line.addWidget(rm)
-
-                holder = QWidget()
-                holder.setLayout(line)
+                entry.addLayout(line)
+                if not r["hidden"]:
+                    txt = QLabel()
+                    txt.setObjectName("memoryValue")
+                    txt.setTextFormat(Qt.TextFormat.PlainText)
+                    txt.setText(r["value"])
+                    txt.setWordWrap(True)
+                    txt.setFont(hud_font(9))
+                    txt.setStyleSheet(f"color: {C.WHITE}; background: transparent;")
+                    entry.addWidget(txt)
                 ilay.addWidget(holder)
 
             ilay.addStretch()
             scroll.setWidget(inner)
             self._lay.addWidget(scroll)
 
-        close = QPushButton("CLOSE")
-        close.setFixedHeight(30)
-        close.setFont(hud_font(9))
-        close.setCursor(Qt.CursorShape.PointingHandCursor)
-        close.setStyleSheet(f"""
-            QPushButton {{ background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px; }}
-            QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
-        """)
+        actions = QHBoxLayout()
+        add = self._button("Add memory")
+        add.setEnabled(readable)
+        add.clicked.connect(lambda: self._edit())
+        close = self._button("Close")
         close.clicked.connect(self.hide)
-        self._lay.addWidget(close)
+        actions.addWidget(add)
+        actions.addWidget(close)
+        self._lay.addLayout(actions)
 
         self._settle(before)
         # …and again once Qt has polished the new children, because the size
         # hint is not final until then. Harmless when the first pass already
         # got it right: _settle is idempotent.
-        QTimer.singleShot(0, lambda g=before: self._settle(g))
+        self._settle_before = before
+        self._settle_timer.start(0)
+
+    def _settle_current(self):
+        self._settle(self._settle_before)
+
+    def _button(self, text):
+        button = QPushButton(text)
+        button.setFixedHeight(30)
+        button.setFont(hud_font(9))
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setStyleSheet(f"""
+            QPushButton {{ background: transparent; color: {C.PRI}; padding: 0 6px;
+                border: 1px solid {C.BORDER}; border-radius: 3px; }}
+            QPushButton:hover, QPushButton:focus {{ color: {C.TEXT}; border-color: {C.PRI}; }}
+        """)
+        return button
+
+    def _edit(self, row=None):
+        editor = _FactEditor(self, row)
+        if editor.exec():
+            QTimer.singleShot(0, self._refresh)
+        editor.deleteLater()
 
     def _forget(self, category: str, key: str):
+        from PyQt6.QtWidgets import QMessageBox
+        if QMessageBox.question(self, "Forget fact?", "Delete the selected local memory?",
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
         from memory.memory_manager import forget
-        forget(key, category)
+        try:
+            result = forget(key, category)
+        except OSError:
+            QMessageBox.warning(self, "Memory", "Could not save. Check local permissions.")
+            return
+        if not result.startswith("Forgotten"):
+            QMessageBox.warning(self, "Memory", "Entry missing or unreadable. Reopen Memory.")
         # Rebuild on the NEXT event-loop turn, not inside this click handler.
-        # The rebuild destroys the very ✕ button that emitted this signal, and
+        # The rebuild destroys the Forget button that emitted this signal, and
         # Qt is entitled to touch the sender after a slot returns; tearing it
         # down mid-emission is how a widget ends up half-alive on screen.
-        QTimer.singleShot(0, self._rebuild)
+        QTimer.singleShot(0, self._refresh)
 
 
 class _ScrollSafeCombo(QComboBox):

@@ -1,3 +1,33 @@
+# Lyra-Hades
+
+**v0.1.0-alpha.1 · Interruptible voice prototype for Arch Linux and Hyprland**
+
+Lyra and Hades share one PyQt6 desktop app. Click the name to switch between Lyra (Aoede) and Hades (Charon). Each voice remembers its own volume. Both start at 55%. The microphone stays off at launch.
+
+### What works in this fork
+
+- Gemini text chat and Live voice, with local PipeWire audio, interruption, reconnect and per-voice playback volume.
+- A reactive HUD with thermal backoff, local memory review and optional desktop login startup.
+- Optional local wake detection using the existing Hey Jarvis model where installed.
+
+Run `python main.py` in a configured environment. Use Setup to save the Gemini key in the desktop keyring and review the free-tier confirmation. Confirm your project's tier and limits in Google AI Studio. The app cannot verify billing. Gemini receives submitted chat text and live microphone audio during a call. Review any extra context before sharing. F4 starts or ends Live after setup. Esc interrupts playback. Setting volume to zero leaves capture unchanged.
+
+### Validation and limits
+
+66 automated tests passed in isolated runs. The user tested Live and reconnected successfully before the latest audio changes. The revised echo filter and gain controls passed synthetic tests, including isolated PipeWire playback. Real-room echo, soft interruptions and end-to-end latency still need field testing.
+
+The next milestone is repeatable headset and speaker testing across both voices, with reconnect and shutdown checks. The current entry point keeps unrestricted upstream desktop automation disabled.
+
+### Attribution
+
+Personal, noncommercial fork of [FatihMakes/Mark-LVIII](https://github.com/FatihMakes/Mark-LVIII). Modified the dashboard, personas, audio handling, memory controls and launch path. The original [CC BY-NC 4.0 license](LICENSE) applies.
+
+---
+
+## Original upstream documentation
+
+The following describes the upstream project. Its feature list and installation instructions do not describe the supported scope of this alpha.
+
 # ⚙️ MARK LVIII (58)
 ### The Ultimate Cross-Platform Personal AI Assistant — By FatihMakes
 

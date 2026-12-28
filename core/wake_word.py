@@ -56,12 +56,10 @@ def is_ready() -> bool:
         models_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
         if not models_dir.is_dir():
             return False
-        has_wake = (any(models_dir.glob(f"{WAKE_MODEL}*.onnx"))
-                    or any(models_dir.glob(f"{WAKE_MODEL}*.tflite")))
-        has_mel = (any(models_dir.glob("melspectrogram*.onnx"))
-                   or any(models_dir.glob("melspectrogram*.tflite")))
-        has_emb = (any(models_dir.glob("embedding_model*.onnx"))
-                   or any(models_dir.glob("embedding_model*.tflite")))
+        # The detector explicitly uses ONNX; TFLite-only files are not ready.
+        has_wake = any(models_dir.glob(f"{WAKE_MODEL}*.onnx"))
+        has_mel = any(models_dir.glob("melspectrogram*.onnx"))
+        has_emb = any(models_dir.glob("embedding_model*.onnx"))
         return bool(has_wake and has_mel and has_emb)
     except Exception:
         return False
@@ -86,11 +84,19 @@ def install_and_download(logger: Callable[[str], None] = print,
             if r.returncode != 0:
                 tail = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or [""]
                 return False, f"pip install failed: {tail[0][:160]}"
+        # Older openWakeWord distributions bundle the ONNX assets and do not
+        # expose download_models(). Do not download or reinstall a ready model.
+        if is_ready():
+            logger("Wake word: existing ONNX models are ready.")
+            return True, "Wake word installed and ready."
+
         # Download the pretrained melspectrogram/embedding + wake models.
         logger("Wake word: downloading models…")
         _tell("Wake word: downloading models…")
         try:
             import openwakeword.utils as _u
+            if not callable(getattr(_u, "download_models", None)):
+                return False, "This openWakeWord version has no downloader and its bundled ONNX assets are missing."
             try:
                 _u.download_models([WAKE_MODEL])
             except TypeError:
@@ -136,8 +142,19 @@ class WakeWordDetector:
         if self._running:
             return True
         try:
+            import inspect
+            import openwakeword
             from openwakeword.model import Model
-            self._model = Model(wakeword_models=[WAKE_MODEL], inference_framework="onnx")
+            if "wakeword_model_paths" in inspect.signature(Model).parameters:
+                # openWakeWord 0.4.x takes explicit ONNX model paths. Passing
+                # the modern keywords would leak them into the preprocessor.
+                model_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
+                paths = sorted(model_dir.glob(f"{WAKE_MODEL}*.onnx"))
+                if not paths:
+                    raise RuntimeError("No Hey Jarvis ONNX model found")
+                self._model = Model(wakeword_model_paths=[str(paths[-1])])
+            else:
+                self._model = Model(wakeword_models=[WAKE_MODEL], inference_framework="onnx")
         except Exception as e:
             self._logger(f"Wake word: could not load model — {e}")
             self._notify("Wake word unavailable — use the WAKE NOW button.")
@@ -157,6 +174,12 @@ class WakeWordDetector:
             self._queue.put_nowait(None)
         except Exception:
             pass
+        # The Lyra loader calls stop from a worker. Give an in-flight
+        # prediction time to finish there, never on Qt's main thread.
+        worker = self._thread
+        if (worker and worker is not threading.current_thread()
+                and threading.current_thread() is not threading.main_thread()):
+            worker.join(timeout=0.6)
         self._model = None
         self._ready = False
 

@@ -1,3 +1,9 @@
+# The desktop starts in local mode. Keep upstream runtime for reference only.
+if __name__ == "__main__":
+    from gui.lyra import launch
+    launch()
+    raise SystemExit(0)
+
 import platform as _platform
 import subprocess as _subprocess
 
@@ -3073,7 +3079,7 @@ def _exit_process(code: int = 0) -> None:
     _os._exit(code)
 
 
-def main():
+def _legacy_main():
     ui = JarvisUI("face.png")
     holder: dict = {}
 
@@ -3097,6 +3103,3 @@ def main():
         except Exception as e:
             print(f"[JARVIS] finish: {e!r}")
     _exit_process(0)
-
-if __name__ == "__main__":
-    main()

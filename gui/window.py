@@ -90,6 +90,7 @@ from PyQt6.QtWidgets import QGridLayout
 
 from gui.style import DISPLAY_CSS, btn_css, hud_font, px_font, scroll_css
 from gui.look import LOOK, AppearanceOverlay, Dock, DockButton, HudRoot, connector
+from gui.lyra_motion import PersonaFade
 from gui.overlays import _framed as _hud_framed
 _hud_framed(AppearanceOverlay)
 from gui.widgets import (AppTiles, ArcLogo, CommandFrame, DataRow, HeaderBar,
@@ -128,11 +129,12 @@ class MainWindow(QMainWindow):
 
         # Load customization from config
         _cfg = _read_full_config()
-        self._assistant_name: str = (_cfg.get("assistant_name") or "JARVIS").strip()
+        self._assistant_name: str = (_cfg.get("assistant_name") or "LYRA").strip()
         _display = self._assistant_name.upper()
 
         # Apply the saved UI colour BEFORE panels/stylesheets are built
-        _ui_color = (_cfg.get("ui_color") or "").strip()
+        from core.personas import persona
+        _ui_color = (_cfg.get("ui_color") or persona(self._assistant_name).accent).strip()
         if _ui_color and _ui_color.lower() != DEFAULT_UI_COLOR:
             apply_ui_accent(_ui_color)
 
@@ -159,7 +161,7 @@ class MainWindow(QMainWindow):
         self.on_push_to_talk   = None   # callable: (enable: bool) -> str scope
         self.ptt_hold          = None   # callable: (held: bool) -> None — windowed chord
         self.wake_get_state    = None   # callable: () -> dict {enabled, awake, ready}
-        self._muted            = False
+        self._muted            = True
         self._current_file: str | None = None
         self._remote_overlay: RemoteKeyOverlay | None = None
         self._customize_overlay: CustomizeOverlay | None = None
@@ -183,6 +185,7 @@ class MainWindow(QMainWindow):
 
         # Center column: HUD + resizable content panel via QSplitter
         self.hud = HudCanvas(face_path, _display)
+        self.hud.muted = True
         self.hud.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._content_panel = self._build_content_panel()
         self._quiz_panel = self._build_quiz_panel()
@@ -440,12 +443,13 @@ class MainWindow(QMainWindow):
         # Clipboard panel (child of central widget, bottom-center)
         self._clipboard_panel = ClipboardPanel(self.centralWidget())
         self._clipboard_panel.action_requested.connect(self._on_clipboard_action)
-        QApplication.clipboard().dataChanged.connect(self._on_clipboard_changed)
+        # Clipboard is never monitored.
 
         # What covers the window while a plugin holds the input lock
         # (core/inputlock) - Face Lock until it has seen the owner.
         from gui.lock_screen import LockScreen
         self._lock_screen = LockScreen(self.centralWidget())
+        self._persona_fade = PersonaFade(self)
 
         self._overlay: SetupOverlay | None = None
         self._ready = self._check_config()
@@ -461,7 +465,17 @@ class MainWindow(QMainWindow):
 
         # Mark 58: the start-up build, and the lines from the panels to the core.
         self._appearance_overlay = None
-        LOOK.on_change(lambda _k: self._on_look_changed(_k))
+        # The process-wide appearance registry outlives individual windows.
+        # Never retain a bound Qt method after the underlying widget is gone.
+        from weakref import WeakMethod
+        target = WeakMethod(self._on_look_changed)
+        def changed(key):
+            slot = target()
+            if slot is not None:
+                slot(key)
+        LOOK.on_change(changed)
+        self.destroyed.connect(lambda: LOOK._listeners.remove(changed)
+                               if changed in LOOK._listeners else None)
         QTimer.singleShot(0, self._update_connectors)
         QTimer.singleShot(250, self._start_boot)
 
@@ -1249,14 +1263,21 @@ class MainWindow(QMainWindow):
         name_col = QVBoxLayout()
         name_col.setSpacing(0)
         display = self._assistant_name.upper()
-        self._title_lbl = QLabel(display)
+        self._title_lbl = QPushButton(display + "  ⇄")
+        self._title_lbl.setObjectName("personaSwitch")
+        self._title_lbl.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self._title_lbl.setFont(px_font(19, QFont.Weight.Light, spacing=3.5))
-        self._title_lbl.setStyleSheet(f"color: {C.WHITE}; background: transparent;")
-        self._title_lbl.setToolTip(self._subtitle(display))
+        self._title_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._title_lbl.setStyleSheet(f"QPushButton {{ color: {C.WHITE}; background: transparent; border: none; text-align: left; padding: 0; }} QPushButton:hover {{ color: {C.PRI}; }}")
+        self._title_lbl.setToolTip("Switch between Lyra and Hades")
+        self._title_lbl.clicked.connect(self._toggle_persona)
         name_col.addWidget(self._title_lbl)
-        self._sub_lbl = QLabel(f"{APP_VERSION}  ·  PERSONAL AI SYSTEM")
+        self._sub_lbl = QLabel()
         self._sub_lbl.setFont(px_font(9, QFont.Weight.DemiBold, spacing=2.2))
-        self._sub_lbl.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent;")
+        self._sub_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+        # Reserve the same space for both names and voices, including on small screens.
+        self._sub_lbl.setFixedWidth(self._sub_lbl.fontMetrics().horizontalAdvance(
+            f"{APP_VERSION}  ·  VOICE / CHARON") + 8)
         name_col.addWidget(self._sub_lbl)
         lay.addLayout(name_col)
         lay.addStretch()
@@ -1326,6 +1347,9 @@ class MainWindow(QMainWindow):
         except Exception:
             engine, voice = "GEMINI LIVE", "--"
         self._engine_label = engine
+        self._sub_lbl.setText(f"{APP_VERSION}  ·  VOICE / {voice}")
+        self._title_lbl.setAccessibleName(
+            f"{self._assistant_name.title()} · {voice.title()} · Switch between Lyra and Hades")
         if hasattr(self, "_row_engine"):
             self._row_engine.set_value(engine, "PRI")
             self._row_voice.set_value(voice)
@@ -1677,7 +1701,7 @@ class MainWindow(QMainWindow):
             lay.addWidget(b)
             return b
 
-        _btn("◉  REMOTE CONTROL", self._open_remote, self._BTN_PRI)
+        _btn("◉  GEMINI CHAT + LIVE", self._open_providers, self._BTN_PRI)
         _btn("⊞  CREATE DESKTOP SHORTCUT", self._create_desktop_shortcut)
         self._autostart_btn = _btn("◉  AUTO-START: OFF", self._toggle_autostart)
         _btn("⚙  CUSTOMISE ASSISTANT", self._open_customize)
@@ -1693,7 +1717,7 @@ class MainWindow(QMainWindow):
         # second thing that does that would undo the fix rather than repeat it.
         # "&&": a single & in a button label is Qt's shortcut marker, and it
         # was being drawn as an underscore — "ENGINE _PROVIDERS".
-        _btn("🔌  ENGINE && PROVIDERS", self._open_providers)
+        _btn("🔌  DISCONNECT GEMINI", self._disconnect_button)
 
         w.adjustSize()
         return w
@@ -2387,7 +2411,7 @@ class MainWindow(QMainWindow):
         self._fs_btn.clicked.connect(self._toggle_fullscreen)
         dock.finish()
         self._status_strip = dock
-        dock.set_right("F4 MUTE  ·  F11 FULLSCREEN  ·  ESC INTERRUPT")
+        dock.set_right("F4 LIVE  ·  F11 FULLSCREEN  ·  ESC INTERRUPT")
         self._refresh_status_strip()
         return dock
 
@@ -2907,7 +2931,7 @@ class MainWindow(QMainWindow):
                 pass
         cw = self.centralWidget()
         ov = CustomizeOverlay(
-            cfg.get("assistant_name", "JARVIS") or "JARVIS",
+            cfg.get("assistant_name", "LYRA") or "LYRA",
             cfg.get("user_name", ""),
             cfg.get("ui_color", "") or DEFAULT_UI_COLOR,
             cfg.get("voice_name", ""),
@@ -2924,14 +2948,23 @@ class MainWindow(QMainWindow):
         if apply_ui_accent(hex_color):
             retheme_all_widgets(old, current_palette())
 
+    def _toggle_persona(self):
+        """An explicit click selects identity and voice, without granting tools."""
+        from core.personas import other
+        from memory.config_manager import get_user_name
+        target = other(self._assistant_name)
+        self._persona_fade.switch(
+            lambda: self._apply_name_update(target.name, get_user_name(), target.accent, target.voice))
+
     def _apply_name_update(self, name: str, user_name: str, ui_color: str = "",
                            voice: str = ""):
         """Update all name/theme-dependent UI elements and persist to config."""
-        self._assistant_name = name.strip() or "JARVIS"
+        previous_name = self._assistant_name
+        self._assistant_name = name.strip() or "LYRA"
         display = self._assistant_name.upper()
         self.setWindowTitle(f"{display} — {APP_VERSION}")
-        self._title_lbl.setText(display)
-        self._title_lbl.setToolTip(self._subtitle(display))
+        self._title_lbl.setText(display + "  ⇄")
+        self._title_lbl.setToolTip("Switch between Lyra and Hades")
         self._log._ai_name_lc = self._assistant_name.lower()
         self.hud._assistant_name = display
 
@@ -2968,7 +3001,7 @@ class MainWindow(QMainWindow):
 
         self._refresh_identity_rows()
 
-        if voice_changed and self.on_voice_change:
+        if (voice_changed or previous_name != self._assistant_name) and self.on_voice_change:
             self.on_voice_change()
 
     def _centre_overlay(self, ov) -> None:
@@ -3198,6 +3231,7 @@ class MainWindow(QMainWindow):
             threading.Thread(target=self.on_text_command, args=(txt,), daemon=True).start()
 
     def _apply_state(self, state: str):
+        self._persona_fade.finish()
         self.hud.state    = state
         self.hud.speaking = (state == "SPEAKING")
         if hasattr(self, "_state_chip"):
@@ -3240,7 +3274,7 @@ class MainWindow(QMainWindow):
             self._overlay.hide()
             self._overlay = None
         self._apply_state("LISTENING")
-        self._assistant_name = _read_full_config().get("assistant_name", "JARVIS") or "JARVIS"
+        self._assistant_name = _read_full_config().get("assistant_name", "LYRA") or "LYRA"
         self._log.append_log(f"SYS: Initialised. OS={os_name.upper()}. {self._assistant_name} online.")
 
 
