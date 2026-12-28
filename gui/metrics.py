@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import psutil
+from core import lyra_gpu
 
 from PyQt6.QtCore import (
     QEasingCurve, QLineF, QMimeData, QObject, QParallelAnimationGroup, QPointF,
@@ -89,6 +90,8 @@ class _SysMetrics:
         self.net  = 0.0   
         self.gpu  = -1.0  
         self.tmp  = -1.0  
+        self._amd = lyra_gpu.discover() if sys.platform.startswith("linux") else None
+        self.gpu_details = "GPU telemetry unavailable"
         self._lock = threading.Lock()
         self._last_net = psutil.net_io_counters()
         self._last_net_t = time.time()
@@ -135,17 +138,21 @@ class _SysMetrics:
         # cycle, reusing the previous reading in between.
         self._slow_tick = (self._slow_tick + 1) % 3
         if self._slow_tick == 1:
-            gpu = self._get_gpu()
+            if self._amd:
+                gpu, details = lyra_gpu.read(self._amd)
+            else:
+                gpu = self._get_gpu()
+                details = "GPU telemetry unavailable" if gpu < 0 else f"GPU busy · {gpu:.0f}%"
             tmp = self._get_temp()
         else:
-            gpu = self.gpu
+            gpu, details = self.gpu, self.gpu_details
             tmp = self.tmp
 
         with self._lock:
             self.cpu = cpu
             self.mem = mem
             self.net = net
-            self.gpu = gpu
+            self.gpu, self.gpu_details = gpu, details
             self.tmp = tmp
 
     def _get_gpu(self) -> float:
@@ -230,6 +237,7 @@ class _SysMetrics:
                 "mem": self.mem,
                 "net": self.net,
                 "gpu": self.gpu,
+                "gpu_details": self.gpu_details,
                 "tmp": self.tmp,
             }
 

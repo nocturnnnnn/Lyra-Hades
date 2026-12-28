@@ -135,6 +135,9 @@ class Call(QObject):
         self.done=Event()
         self.duplex=Duplex()
         self.speaking=False
+        self.reconnected=False
+        self.started=monotonic()
+        self.notice=False
         self.remote_interrupts=0
         self.unmatched=0
         self.meter=QTimer(self)
@@ -175,11 +178,12 @@ class Call(QObject):
         if not self.current():
             return
         if monotonic()>=self.expires:
-            self.end("15-minute session expired. Press F4 to start a new call.")
+            self.end("Session expired at the 15-minute limit. Press F4 for a new call.")
             return
-        if (not self.window.isVisible() or self.window.isMinimized() or
-                not allowed()):
-            self.end("Call stopped · check lock, visibility, temperature and session limit.")
+        if not self.window.isVisible() or self.window.isMinimized():
+            self.end("Call stopped while the dashboard was hidden.")
+        elif not allowed():
+            self.end("Safety stop · screen lock, high temperature or sensor unavailable.")
 
     def start(self):
         if not self.begin():
@@ -191,15 +195,17 @@ class Call(QObject):
         self.window._log.append_log("SYS: Connecting · microphone off · F4 cancels")
         grant,targets,mic=self.grant,self.targets,self.mic
         def run(box):
-            reason="Gemini Live ended."
+            reason=api.live_failure(1000)
             try:
                 validate_devices(targets)
                 if not box.stop.is_set():
                     asyncio.run(_cancellable_stream(grant,mic,box))
+            except api.LiveProblem as e:
+                reason=api.LiveProblem(e.kind,str(e))
             except api.Problem as e:
                 reason=str(e)
             except Exception:
-                reason="Live connection failed. Test connection again."
+                reason="Unexpected Live error. Check Gemini setup."
             finally:
                 box.post("end",reason)
         self.job=bridge().submit("Live",run,self.handle,self.done)
@@ -272,8 +278,8 @@ class Call(QObject):
     def on_listening(self):
         self.window._set_muted(False)
         extra=" · reply excerpts on" if self.grant.voice_notes else ""
-        self.window._file_hint.setText("Gemini Live · mic on"+extra+" · F4 ends call")
-        self.window._mute_btn.set_look("mic","END CALL","GREEN")
+        self.window._file_hint.setText(api.LIVE+" · mic on"+extra+" · F4 ends call")
+        self.window._mute_btn.set_look("mic","END CALL","RED")
 
     def samples(self,data):
         now=monotonic()
@@ -389,11 +395,17 @@ class Call(QObject):
                 return
             self.output.extend(data)
             self._play()
+        elif kind=="notice":
+            self.notice=True
+            self.window._file_hint.setText("Gemini is closing this connection soon · F4 ends call")
+            self.window._log.append_log("SYS: Gemini sent a connection expiry notice.")
         elif kind=="interrupt":
             self.remote_interrupts+=1
             if monotonic()-self.duplex.last_voice > .7:
                 self.unmatched+=1
-            self.interrupt()
+            # Server turn events are never a local Esc while establishing audio.
+            if self.phase!="connecting":
+                self.interrupt()
             self.reply_open=False
             self.skip=False
         elif kind=="turn":
@@ -421,6 +433,8 @@ class Call(QObject):
             bridge().retire(p)
 
     def end(self,reason="Call ended."):
+        failure=reason if isinstance(reason,api.LiveProblem) else None
+        reason=str(reason)
         # Transport cancellation can precede local cleanup on application quit.
         if self.phase=="ended":
             return
@@ -447,10 +461,15 @@ class Call(QObject):
         self.window.call=None
         self.window._set_muted(True)
         self._levels(0.,0.)
-        self.window._log.append_log("SYS: "+reason+" Mic off.")
+        elapsed=max(0,int(monotonic()-self.started))
+        self.window._log.append_log(f"SYS: {reason} Mic off. {elapsed//60}:{elapsed%60:02d} elapsed.")
         if self.remote_interrupts or self.duplex.echo_blocks or self.duplex.noise_blocks:
             self.window._log.append_log(
-                f"SYS: Audio · server interruptions {self.remote_interrupts}, "
+                f"SYS: Reply interruptions {self.remote_interrupts} (not disconnects), "
                 f"without recent strong input {self.unmatched}, "
                 f"likely echo blocks filtered {self.duplex.echo_blocks}, noise blocks {self.duplex.noise_blocks}.")
         self.window.ready_hint()
+        if self.grant and failure:
+            self.window.live_failure(failure,self)
+        elif self.grant and reason!="Call ended.":
+            self.window._file_hint.setText(reason+" Mic off.")

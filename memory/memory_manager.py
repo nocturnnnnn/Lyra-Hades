@@ -465,7 +465,7 @@ def save_confirmed_fact(category: str, key: str, value: str, *, replace=False) -
     }, replace)
 
 
-def all_entries_for_ui(*, strict=False) -> list[dict]:
+def all_entries_for_ui(*, strict=False, revisions=False) -> list[dict]:
     """Show storage errors in the panel, but fail closed during retrieval."""
     if strict:
         with _lock:
@@ -496,8 +496,9 @@ def all_entries_for_ui(*, strict=False) -> list[dict]:
     # Day-only legacy dates are still valid. Within a day show the latest
     # save first, including edits to older preferences and facts.
     rows.sort(key=lambda r: (r["updated"], r["_saved_at"]), reverse=True)
-    for row in rows:
-        del row["_saved_at"]
+    if not revisions:
+        for row in rows:
+            del row["_saved_at"]
     return rows
 
 

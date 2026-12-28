@@ -1,0 +1,166 @@
+"""Small typed-action vocabulary and a read-only, owner-scoped home browser."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import stat
+
+from core.lyra_transport import Problem
+from memory.memory_manager import _sensitive_fact
+
+
+@dataclass(frozen=True)
+class App:
+    name: str
+    program: str
+    aliases: tuple[str, ...]
+    classes: tuple[str, ...]
+
+
+APPS = (
+    App("Zen Browser", "zen-browser", ("zen", "browser", "web browser"), ("zen", "zen-browser")),
+    App("Kitty", "kitty", ("terminal", "terminal at home"), ("kitty",)),
+    App("Dolphin", "dolphin", ("file manager", "files"), ("dolphin", "org.kde.dolphin")),
+    App("Antigravity", "antigravity-ide", ("editor", "ide", "antigravity ide"), ("antigravity-ide", "antigravity")),
+)
+
+
+def intent(text):
+    """Called only on direct composer text. Never parse model or file output."""
+    line = " ".join(text.casefold().split()).rstrip(" .!?")
+    if line in ("/desktop", "/apps", "/files", "/gpu", "gpu status"):
+        return "/gpu" if line == "gpu status" else line
+    line = re.sub(r"^(?:(?:lyra|hades)[, ]+)?(?:(?:can|could|would) you )?(?:please )?", "", line)
+    if not re.match(r"^(?:open|launch|start|run|execute|show|browse)\b", line):
+        return None
+    target = re.sub(r"^\w+\s+(?:(?:the|a|an|my) )?", "", line)
+    target = re.sub(r"(?: for me)?(?:,? please)?$", "", target)
+    for app in APPS:
+        if target in (app.name.lower(), app.program, *app.aliases):
+            return app
+    if target in ("home", "home folder", "file", "folder", "directory", "document"):
+        return "/files"
+    if target in ("desktop", "apps", "applications"):
+        return "/desktop"
+    if target in ("gpu", "gpu status"):
+        return "/gpu"
+    if line.startswith(("show ", "start ")) and not re.search(
+            r"[/~\\;&|$]|\b(?:terminal|browser|kitty|zen|editor|dolphin|antigravity|sudo|file|folder|app)\b", line):
+        return None
+    return "unsupported"
+
+
+def launch_path(app):
+    if not any(app is known for known in APPS) or os.geteuid() != os.getuid() or not os.getuid():
+        raise Problem("Use a registered app in a normal user session.")
+    path = Path("/usr/bin") / app.program
+    try:
+        target = path.resolve(strict=True)
+        meta = target.stat()
+        if (not stat.S_ISREG(meta.st_mode) or not os.access(target, os.X_OK)
+                or meta.st_mode & (stat.S_ISUID | stat.S_ISGID)):
+            raise ValueError
+        for entry in (target, *target.parents):
+            info = entry.stat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError
+    except (OSError, ValueError):
+        raise Problem(f"{app.name} is missing or its installation could not be verified.") from None
+    return str(path)
+
+
+_TEXT = {".txt", ".md", ".rst", ".csv", ".tsv", ".xml", ".html", ".css", ".py", ".js", ".ts"}
+_PRIVATE = re.compile(r"secret|credential|passwd|password|token|api[ _-]?key|auth[ _-]?key|"
+                      r"(?:^|[ _-])keys?(?:[ ._-]|$)|keyring|private|cookies?|wallet|id_(rsa|ed25519|ecdsa)|recovery[ _-]?code", re.I)
+_LIMIT = 96 * 1024
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def safe_name(name):
+    return (name.isprintable() and not name.startswith(".") and "/" not in name and "\\" not in name
+            and name.casefold() not in {"config", "memory", "node_modules", "__pycache__", "venv"}
+            and not _PRIVATE.search(name) and not _sensitive_fact(name, ""))
+
+
+@contextmanager
+def folder(path):
+    """Open each directory relative to its checked parent, never via a followed link."""
+    home = Path.home()
+    uid = os.getuid()
+    if not uid or uid != os.geteuid() or not path.is_relative_to(home) or home == Path("/"):
+        raise Problem("Choose a folder in your own home directory.")
+    parts = path.relative_to(home).parts
+    if len(parts) > 24 or any(not safe_name(p) for p in parts):
+        raise Problem("Private, hidden or out-of-scope path.")
+    fd = os.open("/", _DIR)
+    try:
+        for name in home.parts[1:]:
+            child = os.open(name, _DIR, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        root = os.fstat(fd)
+        if root.st_uid != uid:
+            raise Problem("Home ownership could not be verified.")
+        for name in parts:
+            child = os.open(name, _DIR, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            meta = os.fstat(fd)
+            if meta.st_uid != uid or meta.st_dev != root.st_dev:
+                raise Problem("Only your own home folders on the same device are available.")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _text_file(path, meta):
+    return (stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_nlink == 1
+            and not meta.st_mode & 0o6111 and meta.st_size <= _LIMIT
+            and path.suffix.casefold() in _TEXT and safe_name(path.name))
+
+
+def entries(path):
+    rows = []
+    with folder(path) as fd, os.scandir(fd) as listing:
+        device = os.fstat(fd).st_dev
+        for index, entry in enumerate(listing):
+            if index >= 512:
+                return sorted(rows), True
+            if not safe_name(entry.name):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if info.st_uid != os.getuid() or info.st_dev != device:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                rows.append((0, entry.name))
+            elif _text_file(path / entry.name, info):
+                rows.append((1, entry.name))
+    return sorted(rows), False
+
+
+def preview(path):
+    with folder(path.parent) as parent:
+        meta = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if not _text_file(path, meta) or meta.st_dev != os.fstat(parent).st_dev:
+            raise Problem("Choose a small, non-executable text document you own.")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY, dir_fd=parent)
+        try:
+            current = os.fstat(fd)
+            if not _text_file(path, current) or not os.path.samestat(meta, current):
+                raise Problem("File changed. Choose it again.")
+            data = os.read(fd, _LIMIT + 1)
+            if len(data) != current.st_size or os.fstat(fd).st_mtime_ns != current.st_mtime_ns:
+                raise Problem("File changed. Choose it again.")
+        finally:
+            os.close(fd)
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeError:
+        raise Problem("Only UTF-8 text is supported.") from None
+    if "\x00" in text or _sensitive_fact("", text):
+        raise Problem("Binary or potentially sensitive content. Preview withheld.")
+    return text

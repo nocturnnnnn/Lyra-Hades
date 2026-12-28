@@ -1356,7 +1356,7 @@ class MemoryOverlay(_HudOverlay):
 
         summary = (f"{len(rows)} saved locally for Lyra and Hades · newest first" if readable
                    else "Cannot read memory/long_term.json. No changes were made.")
-        cap = QLabel(summary + "\nPlain text on this device. Review context before sharing with Gemini.")
+        cap = QLabel(summary + "\nPlain text on this device. Manage saved Live sharing in Review Context.")
         cap.setWordWrap(True)
         cap.setFont(hud_font(8))
         cap.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")

@@ -490,15 +490,20 @@ class HudCanvas(QWidget):
     # the core brightens with the voice. Nothing here is decoration that moves
     # for its own sake, which is what made the old glowing orb feel dead.
 
+    def _speaker_colour(self):
+        from core.personas import persona
+        return qcol(persona(self._assistant_name).accent)
+
     def _core_colours(self):
         if self.muted:
             return qcol(C.PRI), qcol(C.PRI_DIM)
         if self.speaking:
-            return qcol(C.PRI), qcol(C.ACC)
+            voice = self._speaker_colour()
+            return voice, voice.lighter(112)
         if self.state in ("THINKING", "PROCESSING"):
             return qcol(C.PRI), qcol(C.ACC2)
         if self.state in ("LISTENING", "WAKE"):
-            return qcol(C.PRI), qcol(C.GREEN)
+            return qcol(C.RED), qcol(C.RED).lighter(112)
         return qcol(C.PRI), qcol(C.PRI_DIM)
 
     def _paint_core(self, p: QPainter, cx: float, cy: float, r: float,
@@ -612,7 +617,7 @@ class HudCanvas(QWidget):
         if progress < 1 or pixels > 1536:
             draw(p, centre)
             return
-        key = (radius, dpr, C.PRI, key)
+        key = (radius, dpr, C.PRI, self.muted, self.state, self._assistant_name, key)
         cached = self._deck_layers.get(name)
         if not cached or cached[0] != key:
             tile = QPixmap(pixels, pixels)
@@ -642,16 +647,7 @@ class HudCanvas(QWidget):
         t = self._core_phase
         amp = self._amp_disp
         gk = LOOK.glow
-        if self.muted:
-            main, acc = qcol(C.PRI), qcol(C.PRI_DIM)
-        elif self.speaking:
-            main, acc = qcol(C.PRI), qcol(C.AMB)
-        elif self.state in ("THINKING", "PROCESSING"):
-            main, acc = qcol(C.PRI), qcol(C.ACC2)
-        elif self.state in ("LISTENING", "WAKE"):
-            main, acc = qcol(C.PRI), qcol(C.GREEN)
-        else:
-            main, acc = qcol(C.PRI), qcol(C.PRI)
+        main, acc = self._core_colours()
         cpu, mem, net = getattr(self, "_ro", (0.0, 0.0, ""))
         par_x, par_y = self._par
 
@@ -1084,18 +1080,7 @@ class HudCanvas(QWidget):
         elif self._avatar is not None and self.hud_style == "face":
             r_head = min(fw * 0.355, band_h / (self._avatar.SPAN + 0.08))
             head_cy = band_t + (band_h - self._avatar.SPAN * r_head) / 2.0 + r_head
-            if self.muted:
-                main, acc = qcol(C.PRI), qcol(C.PRI_DIM)
-            else:
-                main = qcol(C.PRI)
-                if self.speaking:
-                    acc = qcol(C.ACC)
-                elif self.state in ("THINKING", "PROCESSING"):
-                    acc = qcol(C.ACC2)
-                elif self.state in ("LISTENING", "WAKE"):
-                    acc = qcol(C.GREEN)
-                else:
-                    acc = qcol(C.PRI)
+            main, acc = self._core_colours()
             self._avatar.paint(p, cx, head_cy, r_head, main, acc, qcol(C.BG))
         elif self._reactor is not None:
             ext = Reactor3D.TOP + Reactor3D.BOTTOM
@@ -1110,11 +1095,11 @@ class HudCanvas(QWidget):
         if self.muted:
             txt, col = "MUTED", qcol(C.MUTED_C)
         elif self.speaking:
-            txt, col = "SPEAKING", qcol(C.AMB if self.hud_style == "deck" else C.ACC)
+            txt, col = f"{self._assistant_name} · SPEAKING", self._speaker_colour()
         elif self.state in ("THINKING", "PROCESSING"):
             txt, col = self.state, qcol(C.ACC2)
         elif self.state in ("LISTENING", "WAKE"):
-            txt, col = self.state, qcol(C.GREEN)
+            txt, col = ("YOUR MIC · LISTENING" if self.state == "LISTENING" else "WAKE"), qcol(C.RED)
         else:
             txt, col = str(self.state), qcol(C.PRI)
         p.setFont(px_font(13, QFont.Weight.DemiBold, spacing=5))
@@ -1152,7 +1137,7 @@ class HudCanvas(QWidget):
                     wave = (math.sin(u * 23 + t * 7.0) * 0.55 + math.sin(u * 41 - t * 11.0) * 0.30
                             + math.sin(u * 9 + t * 3.0) * 0.15)
                     path.lineTo(cx - span / 2 + u * span, wy - env * amp * 26.0 * wave)
-            base = col if (amp > 0.05 or self.muted) else qcol(C.PRI)
+            base = col
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(with_alpha(base, 0.12), 5))
             p.drawPath(path)
@@ -1187,7 +1172,7 @@ class HudCanvas(QWidget):
                     shimmer = 0.55 + 0.45 * math.sin(self._core_phase * 3.0 + i * 0.7)
                     hgt = 1.5 + amp * 22.0 * env * shimmer
                     c = (blend(col, 0.35 + 0.65 * env) if amp > 0.05
-                         else blend(C.PRI, 0.28 + 0.2 * env))
+                         else blend(col, 0.28 + 0.2 * env))
                 x = wx0 + i * bw
                 w = max(1.5, bw - 2.0)
                 p.fillRect(QRectF(x, wy - hgt, w, hgt), c)

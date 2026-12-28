@@ -53,7 +53,7 @@ class Wake(Call):
         self.window._apply_state("WAKE")
         suffix="then Gemini Live" if self.start_live else "local only"
         self.window._file_hint.setText("Hey Jarvis · "+suffix+" · F4 stops")
-        self.window._mute_btn.set_look("mic","STOP WAKE","GREEN")
+        self.window._mute_btn.set_look("mic","STOP WAKE","RED")
 
     def samples(self,data):
         self.duplex.filter_input(data,monotonic())
@@ -80,7 +80,7 @@ class Wake(Call):
             self.end("Hey Jarvis detected.")
             if self.start_live and home.digest and not home.pending:
                 # A separate new session and capture process, no wake samples.
-                home._start_live()
+                home._start_live(extra="")
             else:
                 QApplication.alert(home)
                 home._input.setFocus()

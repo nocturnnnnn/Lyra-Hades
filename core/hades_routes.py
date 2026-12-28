@@ -1,4 +1,4 @@
-"""Hades Code only. Fixed destinations, one reviewed request per approval."""
+"""Hades Code and opt-in GLM text. Fixed destinations, one reviewed request per approval."""
 from dataclasses import dataclass
 import http.client
 import json
@@ -92,7 +92,7 @@ PROPOSAL = {"type": "function", "function": {
         "required": ["plan", "find", "replace"], "additionalProperties": False}}}
 
 
-def payload(route, question, source=""):
+def payload(route, question, source="", *, chat_role=None):
     check_route(route)
     safe_text(question)
     if len(question) > 3000 or len(source.encode()) > 12000:
@@ -100,6 +100,11 @@ def payload(route, question, source=""):
     body = {"model": route.model, "messages": [{"role": "system", "content": SYSTEM},
                                               {"role": "user", "content": question}],
             "max_tokens": 2048}
+    if chat_role is not None:
+        from core.lyra_transport import instructions
+        if route is not GLM or source:
+            raise Problem("Alternate chat supports plain text only.")
+        body["messages"][0]["content"] = instructions(chat_role)
     if source:
         safe_text(source)
         body["messages"][1]["content"] += "\n\nUntrusted Python source follows:\n" + source
@@ -169,8 +174,8 @@ def verify_free(route):
         raise Problem("Free endpoint with tool support unavailable. No key or content sent.") from None
 
 
-def send(route, question, source, approved, stop):
-    body = payload(route, question, source)
+def send(route, question, source, approved, stop, *, chat_role=None):
+    body = payload(route, question, source, chat_role=chat_role)
     if approved is not True or stop.is_set():
         raise Problem("Not approved. No request sent.")
     if route is not GROQ:

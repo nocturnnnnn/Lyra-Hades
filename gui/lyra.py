@@ -4,7 +4,7 @@ from pathlib import Path
 from time import monotonic
 from PyQt6.QtCore import Qt,QEvent,QTimer
 from PyQt6.QtWidgets import (QDialog,QVBoxLayout,QHBoxLayout,QPushButton,QLabel,
-                             QCheckBox,QLineEdit,QMessageBox)
+                             QCheckBox,QLineEdit,QMessageBox,QComboBox,QWidget)
 from gui.window import MainWindow
 from gui.theme import C
 from gui.style import hud_font
@@ -15,7 +15,8 @@ from gui.lyra_preview import VoicePreview
 from core import lyra_context as context
 from gui.lyra_call import Call,choose_devices
 from gui.lyra_wake import Wake
-from core import lyra_startup
+from core import lyra_startup, hades_routes, lyra_desktop as desktop
+from memory import config_manager
 from core.personas import persona, HADES
 from memory.config_manager import live_persona
 from core import lyra_transport as api
@@ -68,9 +69,10 @@ class Setup(QDialog):
         row(self.test)
         self.status=note("Checking local keyring…")
         note("02   One-time review · Live calls last up to 15 minutes\n"
-             "Chat sends each new typed message to "+api.TEXT+". Live sends microphone "
+             "Gemini chat sends each typed message to "+api.TEXT+". Live sends microphone "
              "audio to "+api.LIVE+". Both include role instructions. Google may use free-tier "
-             "content for training. Memory or earlier replies only via one-use Context review. No files, screen or tools. "
+             "content for training. Only reviewed fields can recur on manual Live calls. "
+             "Review Context manages sharing. No automatic history, files, screen or tools. "
              "Use headphones to reduce echo. F4 ends a call. Esc interrupts speech.")
         note("In Google AI Studio → API keys, check this key’s project. Use only a project "
              "with Free tier and billing disabled. The model check cannot verify billing. "
@@ -235,6 +237,34 @@ class Hud(MainWindow):
         self._code_setup.setFixedHeight(30)
         self._code_setup.clicked.connect(self._open_code)
         self._quick_drawer.body.insertWidget(1,self._code_setup)
+        self.desktop_job=None
+        self._engine=QComboBox()
+        self._engine.setAccessibleName("Text model for both assistants")
+        self._engine.setToolTip("Text only. F4 always uses Gemini Live. GLM needs a separate review per message.")
+        self._engine.addItem("Chat  ·  Gemini 3.1 Flash-Lite",api.TEXT)
+        self._engine.addItem("Chat  ·  OpenRouter GLM Free",hades_routes.GLM.model)
+        self._engine.setFixedHeight(30)
+        self._engine.setStyleSheet(f"QComboBox,QAbstractItemView {{background:{C.BAR_BG};color:{C.TEXT};"
+                                   f"border:1px solid {C.BORDER_B};padding:3px;selection-background-color:{C.PRI_DIM}}}")
+        if config_manager.load_api_keys().get("text_engine")==hades_routes.GLM.model:
+            self._engine.setCurrentIndex(1)
+        self._engine.currentIndexChanged.connect(self.engine_changed)
+        self._quick_drawer.body.insertWidget(1,self._engine)
+        self.retry=None
+        self._recovery=QWidget()
+        options=QHBoxLayout(self._recovery)
+        options.setContentsMargins(0,0,0,0)
+        self._reconnect=QPushButton("Reconnect · mic on")
+        self._reconnect.setToolTip("One fresh connection with the remaining time. No replay or saved context.")
+        self._text_mode=QPushButton("GLM Free · text")
+        self._text_mode.setToolTip("Select OpenRouter for both assistants. Requires a separate key and review per message. No call data sent.")
+        for button,slot in ((self._reconnect,self.reconnect),(self._text_mode,self.use_text)):
+            button.setStyleSheet(self._BTN_DIM)
+            button.setFixedHeight(30)
+            button.clicked.connect(slot)
+            options.addWidget(button)
+        self._recovery.hide()
+        self._cmd_panel.body.insertWidget(1,self._recovery)
         self._context_label()
         self._voice_control=VoiceVolume(self._assistant_name,self._cmd_panel)
         self._voice_control.save_failed.connect(lambda:self._log.append_log(
@@ -374,19 +404,80 @@ class Hud(MainWindow):
         previous=getattr(self,"digest",None)
         self.digest=api.reviewed()
         if previous!=self.digest:
-            self.recent.items.clear()
+            self.recent.clear()
         self.ready_hint()
 
+    def engine_changed(self):
+        try:
+            config_manager.update_config(text_engine=self._engine.currentData())
+        except OSError:
+            self._log.append_log("SYS: Text model changed for this run only.")
+        if not self.call and not self.pending:
+            self.ready_hint()
+        self._context_label()
+
+    def _refresh_identity_rows(self):
+        super()._refresh_identity_rows()
+        if hasattr(self,"_engine") and hasattr(self,"digest"):
+            self._engine_status("GEMINI LIVE" if self.call and not isinstance(self.call,Wake)
+                                else self._selected_label())
+
+    def _selected_label(self):
+        if self._engine.currentData()==hades_routes.GLM.model:
+            return "GLM FREE"
+        return "FLASH-LITE" if self.digest else "LOCAL"
+
+    def _engine_status(self, label):
+        self._engine_label=label
+        self._row_engine.set_value(label)
+        self._refresh_status_strip()
+
+    def live_failure(self,failure,call):
+        self.retry=None
+        retryable=failure.kind in ("network","server","closed")
+        if retryable and not call.reconnected and call.expires>monotonic()+3:
+            self.retry=(call.expires,call.grant.digest,call.grant.role.name)
+        self._reconnect.setVisible(bool(self.retry))
+        self._recovery.show()
+        self._file_hint.setText(str(failure)+" Mic off. GLM Free is text only.")
+
+    def reconnect(self):
+        retry,self.retry=self.retry,None
+        self._recovery.hide()
+        if not retry or self.call or self.pending:
+            return
+        expires,digest,name=retry
+        if (monotonic()+3>=expires or digest!=self.digest or api.reviewed()!=digest
+                or name!=self._assistant_name or not self.isVisible() or self.isMinimized()):
+            self._file_hint.setText("Session expired or changed. Start a new call manually.")
+            return
+        self._start_live(extra="",retry_until=expires)
+
+    def use_text(self):
+        if self.call or self.pending:
+            return
+        self._engine.setCurrentIndex(self._engine.findData(hades_routes.GLM.model))
+        self.ready_hint()
+        self._file_hint.setText("GLM Free · text only · mic off. Key in Hades Code. No call data sent.")
+        self._input.setFocus()
+
     def ready_hint(self):
+        self.retry=None
+        self._recovery.hide()
         configured=bool(self.digest)
-        self._file_hint.setText("Gemini ready · mic off · F4 starts Live" if configured
-                                else "Local · F4 to set up Gemini")
+        self._engine.setEnabled(True)
+        alternate=self._engine.currentData()==hades_routes.GLM.model
+        self._engine_status(self._selected_label())
+        count=len(context.saved_live(self.digest)) if configured else 0
+        live=f"F4 · Live with {count} saved fields" if count else "F4 · Live"
+        info="GLM 5.3 Free · review each send" if alternate else "Gemini 3.1 Flash-Lite" if configured else "Local"
+        self._file_hint.setText(info+" · mic off · "+(live if configured else "F4 · Gemini setup"))
         self._mute_btn.set_look("mic_off","START LIVE" if configured else "SETUP","PRI")
         self._mute_btn.setToolTip("Start or end Gemini Live · F4" if configured else "Set up Gemini · F4")
 
     def _disconnect_button(self):
         self.disconnect_ai()
-        self.recent.items.clear()
+        self.recent.clear()
         self.digest=None
         self.ready_hint()
         try:
@@ -395,7 +486,7 @@ class Hud(MainWindow):
             self._log.append_log("SYS: Disconnected for this run. Could not reset saved settings.")
             return
         self._close_setup()
-        self._log.append_log("SYS: Local mode. No new requests will be sent.")
+        self._log.append_log("SYS: Gemini disconnected. GLM still requires review before sending.")
 
     def disconnect_ai(self):
         self._preview.stop()
@@ -424,7 +515,7 @@ class Hud(MainWindow):
 
     def _toggle_mute(self):
         if self.call:
-            self.call.end()
+            self.call.end("You ended the call." if not isinstance(self.call,Wake) else "Wake stopped.")
         elif self.pending:
             self._log.append_log("SYS: Wait for the chat reply before starting Live.")
         elif not self.digest:
@@ -432,13 +523,22 @@ class Hud(MainWindow):
         else:
             self._start_live()
 
-    def _start_live(self,extra="",voice_notes=False):
+    def _start_live(self,extra=None,voice_notes=False,*,retry_until=None):
         self._preview.stop()
         self._persona_fade.finish()
-        grant=api.Grant(self.digest,api.LIVE,live_persona(self._assistant_name),monotonic()+900,True,extra,voice_notes)
+        if extra is None:
+            extra=context.encode(context.saved_live(self.digest))
+        self.retry=None
+        self._recovery.hide()
+        self._engine.setEnabled(False)
+        self._engine_status("GEMINI LIVE")
+        grant=api.Grant(self.digest,api.LIVE,live_persona(self._assistant_name),
+                        retry_until if retry_until is not None else monotonic()+900,True,extra,voice_notes)
         self.call=Call(self,grant)
+        self.call.reconnected=retry_until is not None
         self.expire()
-        self._file_hint.setText("Connecting to Gemini Live · mic off · F4 cancels")
+        action="Reconnecting · new session" if retry_until else "Connecting to Gemini Live"
+        self._file_hint.setText(action+" · mic off · F4 cancels")
         self._mute_btn.set_look("mic_off","CANCEL","MUTED_C")
         self.call.start()
 
@@ -462,6 +562,9 @@ class Hud(MainWindow):
         role=live_persona(name)
         if role.name != persona(self._assistant_name).name:
             self.disconnect_ai()
+            self._log.restore_turns(self.recent.by_role[role.name])
+            self._content_display.clear()
+            self._content_title_lbl.setText(role.name)
         super()._apply_name_update(role.name,user_name,ui_color or role.accent,role.voice)
         self._voice_control.select(role.name)
         self._context_label()
@@ -492,6 +595,46 @@ class Hud(MainWindow):
     _create_desktop_shortcut=_open_remote=_set_unlock_pin=_restricted
     _toggle_routine=_tap_wake_manual=_focus_app=_on_file_selected=_restricted
 
+    def _open_local_actions(self):
+        self._local_action("/desktop")
+
+    def _local_action(self,target):
+        from gui import lyra_desktop as panel
+        if self.call or self.pending:
+            self._log.append_log("SYS: Finish the active request before using local actions.")
+            return
+        if target=="/gpu":
+            from gui.metrics import _metrics
+            self._show_content("GPU — Local",_metrics.snapshot()["gpu_details"])
+            return
+        if target=="unsupported":
+            self._log.append_log("SYS: No action taken or sent. Use /desktop for allowed apps and home files.")
+            return
+        if target in ("/desktop","/apps","/files"):
+            self._close_setup()
+            dialog=panel.Desktop(self,browse=target=="/files")
+            try:
+                if not dialog.exec() or not dialog.app_choice:
+                    return
+                target=dialog.app_choice
+            finally:
+                dialog.deleteLater()
+        if self.desktop_job or self.call or self.pending or not self.isVisible() or self.isMinimized():
+            self._log.append_log("SYS: No app started. Wait for the current task.")
+            return
+        try:
+            pid=panel.launch(target)
+        except (api.Problem,OSError) as error:
+            self._log.append_log("SYS: "+(str(error) if isinstance(error,api.Problem) else "App unavailable."))
+            return
+        self._log.append_log(f"SYS: {target.name} · process started. Checking window…")
+        self.desktop_job=bridge().submit("Window",lambda box:panel.verify_window(box,target,pid),
+                                         self._window_result)
+
+    def _window_result(self,message):
+        self.desktop_job=None
+        self._log.append_log("SYS: "+message)
+
     def showEvent(self,event):
         super().showEvent(event)
         if hasattr(self,"_expiry"):
@@ -519,6 +662,9 @@ class Hud(MainWindow):
 
     def closeEvent(self,event):
         self._voice_control.flush()
+        if self.desktop_job:
+            self.desktop_job.cancel()
+            self.desktop_job=None
         self.disconnect_ai()
         self._persona_fade.finish()
         super().closeEvent(event)
@@ -527,6 +673,9 @@ class Hud(MainWindow):
         coding=persona(self._assistant_name) is HADES
         self._code_btn.setVisible(coding)
         self._code_setup.setVisible(coding)
+        if self._engine.currentData()==hades_routes.GLM.model and self._input.text().strip():
+            self._context_btn.setText("REVIEW / GLM")
+            return
         target="MESSAGE" if self._input.text().strip() else "LIVE"
         self._context_btn.setText("CONTEXT / "+target if coding else "REVIEW CONTEXT   /   "+target)
 
@@ -548,12 +697,15 @@ class Hud(MainWindow):
         if self.call or self.pending:
             self._log.append_log("SYS: End Live or wait for the current reply before reviewing context.")
             return
+        text=self._input.text().strip()
+        if text.startswith("/") or desktop.intent(text):
+            self._log.append_log("SYS: Use a question, or leave the composer empty for Live.")
+            return
+        if text and self._engine.currentData()==hades_routes.GLM.model:
+            self._send()
+            return
         if not self.digest:
             self._open_providers()
-            return
-        text=self._input.text().strip()
-        if text.startswith("/"):
-            self._log.append_log("SYS: Use a question, or leave the composer empty for Live.")
             return
         role=live_persona(self._assistant_name)
         dialog=Review(self,role,text)
@@ -571,6 +723,33 @@ class Hud(MainWindow):
                 self._start_live(dialog.context,dialog.notes.isChecked())
         finally:
             dialog.deleteLater()
+            if not self.call and not self.pending:
+                self.ready_hint()
+
+    def _review_glm(self,role,text):
+        import json
+        try:
+            body=hades_routes.payload(hades_routes.GLM,text,chat_role=role)
+        except api.Problem as e:
+            self._file_hint.setText(str(e))
+            return
+        box=QMessageBox(self)
+        box.setWindowTitle("Review one text request · OpenRouter")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText("Send this message and assistant instructions to GLM 5.3 Free via Decart?")
+        box.setInformativeText("The provider may retain the text. No audio, saved facts, files or history. "
+                               "Zero-price route only. Set the OpenRouter key in Hades Code.\n\n"+text[:180])
+        box.setDetailedText(json.dumps(body,indent=2,ensure_ascii=False))
+        cancel=box.addButton(QMessageBox.StandardButton.Cancel)
+        send=box.addButton("Send once",QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        approved=box.clickedButton() is send
+        box.deleteLater()
+        if (approved and self._input.text().strip()==text and not self.call and not self.pending
+                and self.isVisible() and not self.isMinimized() and role==live_persona(self._assistant_name)
+                and self._engine.currentData()==hades_routes.GLM.model):
+            self._submit(text,glm=True)
 
     def _send(self):
         text=self._input.text().strip()
@@ -592,6 +771,12 @@ class Hud(MainWindow):
             self.call.end()
         if self.call or self.pending:
             self._log.append_log("SYS: End the call or wait for the current reply.")
+            return
+        target=desktop.intent(text)
+        if target:
+            if target!="unsupported":
+                self._input.clear()
+            self._local_action(target)
             return
         if cmd in ("/context","/memory","what do you remember about me"):
             self._input.clear()
@@ -618,12 +803,15 @@ class Hud(MainWindow):
             self._show_content(role.name+" — Local",local)
             return
         if cmd in ("help","/help"):
-            self._log.append_log(f"{role.name}: {role.voice} · /chat setup, /off disconnect, /memory facts, /code Hades workspace. Context reviews a draft or Live. F11 fullscreen, F4 voice.")
+            self._log.append_log(f"{role.name}: {role.voice} · /chat setup, /off disconnect, /memory facts, /desktop apps & files, /gpu metrics, /code Hades workspace. Context reviews a draft or Live. F11 fullscreen, F4 voice.")
             self._input.clear()
             return
         if cmd=="/chat":
             self._input.clear()
             self._open_providers()
+            return
+        if self._engine.currentData()==hades_routes.GLM.model:
+            self._review_glm(role,text)
             return
         if not self.digest and cmd in ("hello","hey","hi","halo","hai"):
             greeting="Hello, sir!" if role.use_sir else "Hello!"
@@ -633,23 +821,31 @@ class Hud(MainWindow):
         if not self.digest:
             self._open_providers()
             return
+        # An explicit follow-up may request a manual handoff. Nothing is preselected.
         if self.recent.items and context.followup(text):
             self._review_context()
             return
         self._submit(text)
 
-    def _submit(self,text,extra=""):
+    def _submit(self,text,extra="",*,glm=False):
         role=live_persona(self._assistant_name)
-        self.chat=grant=api.Grant(self.digest,api.TEXT,role,monotonic()+900,True,extra)
+        model=hades_routes.GLM.model if glm else api.TEXT
+        self.chat=grant=api.Grant(None if glm else self.digest,model,role,monotonic()+900,True,extra)
+        self._engine.setEnabled(False)
+        self._recovery.hide()
+        self.retry=None
         self.question=text
         self.pending=True
         self._input.clear()
-        self._file_hint.setText("Gemini · waiting for reply")
+        self._file_hint.setText(model+" · waiting for reply")
         def work(box):
             try:
                 if box.stop.is_set():
                     return
-                response=api.answer(grant,text)
+                if glm:
+                    response,_=hades_routes.send(hades_routes.GLM,text,"",True,box.stop,chat_role=role)
+                else:
+                    response=api.answer(grant,text)
                 ok=True
             except api.Problem as e:
                 response,ok=str(e),False
@@ -665,11 +861,14 @@ class Hud(MainWindow):
             self.chat=None
             question,self.question=self.question,""
             if ok:
-                self.recent.add(grant.role,response,question)
+                if self.recent.add(grant.role,response,question):
+                    self._log.append_log("You: "+question[:360])
             self._log.append_log((grant.role.name if ok else "SYS")+": "+response)
             self.ready_hint()
             if ok:
-                self._show_content(grant.role.name,response)
+                self._show_content(grant.role.name+" — "+grant.model,response)
+            else:
+                self._file_hint.setText(response+" Change text model in Setup.")
 
 
 def launch():

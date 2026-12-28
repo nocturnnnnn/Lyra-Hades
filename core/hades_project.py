@@ -8,6 +8,7 @@ import secrets
 import stat
 
 from core import code_checks
+from core.lyra_desktop import folder as home_folder, safe_name
 from core.hades_routes import Problem, safe_text
 
 
@@ -17,7 +18,8 @@ def project(path):
             or root.resolve(strict=True) != root or not root.is_dir()
             or root.stat().st_uid != os.getuid() or os.geteuid() == 0):
         raise Problem("Choose a project folder you own, without links. Home and system roots are excluded.")
-    return root
+    with home_folder(root):
+        return root
 
 
 def _read(folder, name, limit):
@@ -43,8 +45,7 @@ def _parent(root, path):
                    for part in path.parts[1:])):
         raise Problem("Select a non-hidden Python source inside the project.")
     rel = path.relative_to(root)
-    if any(part.lower() in {"config","memory","private","secrets","credentials","venv",
-                             "node_modules","__pycache__"} for part in rel.parts):
+    if any(not safe_name(part) for part in rel.parts):
         raise Problem("Private and environment folders are excluded.")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open("/", flags)

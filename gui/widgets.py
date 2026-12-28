@@ -148,7 +148,21 @@ class LogWidget(QTextEdit):
         self._ai_name_lc = "jarvis"   # updated when assistant name changes
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
+        self._gap = QTimer(self)
+        self._gap.setSingleShot(True)
+        self._gap.timeout.connect(self._next)
         self._sig.connect(self._enqueue)
+
+    def restore_turns(self, turns):
+        """Don't let a previous persona's typewriter or queued lines cross the switch."""
+        self._tmr.stop()
+        self._gap.stop()
+        self._queue.clear()
+        self._typing = False
+        self._text = ""
+        self._pos = 0
+        self.setPlainText("\n\n".join(t.text if t.kind == "chat" else f"{t.label}: {t.text}" for t in turns))
+        self.moveCursor(self.textCursor().MoveOperation.End)
 
     def append_log(self, text: str):
         self._sig.emit(text)
@@ -231,7 +245,7 @@ class LogWidget(QTextEdit):
             self._pos += 1
         else:
             self._tmr.stop()
-            QTimer.singleShot(20, self._next)
+            self._gap.start(20)
 
 _FILE_ICONS = {
     "image":   ("🖼", "#00d4ff"), "video":   ("🎬", "#ff6b00"),
@@ -1305,7 +1319,7 @@ class ArcLogo(QWidget):
 class StateChip(QWidget):
     """What the assistant is doing, in the middle of the header."""
 
-    _COLOURS = {"LISTENING": "GREEN", "SPEAKING": "ACC", "THINKING": "ACC2",
+    _COLOURS = {"LISTENING": "RED", "WAKE": "RED", "SPEAKING": "PRI", "THINKING": "ACC2",
                 "PROCESSING": "ACC2", "MUTED": "MUTED_C"}
 
     def __init__(self, parent=None):

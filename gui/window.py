@@ -1207,6 +1207,9 @@ class MainWindow(QMainWindow):
         self._g_mem.set_value(mem, f"{mem:.0f}%")
 
         gpu = snap["gpu"]
+        details = snap.get("gpu_details", "GPU telemetry unavailable")
+        self._g_gpu.setToolTip(details)
+        self._g_gpu.setAccessibleDescription(details)
         if gpu >= 0:
             self._g_gpu.set_value(gpu, f"{gpu:.0f}%")
         else:
@@ -1361,7 +1364,7 @@ class MainWindow(QMainWindow):
     def _refresh_status_strip(self) -> None:
         if not hasattr(self, "_status_strip"):
             return
-        mic = ("MIC · MUTED", "MUTED_C") if self._muted else ("MIC · LIVE", "GREEN")
+        mic = ("MIC · MUTED", "MUTED_C") if self._muted else ("MIC · LIVE", "RED")
         self._status_strip.set_items([
             (f"ENGINE · {getattr(self, '_engine_label', 'GEMINI LIVE')}", "GREEN"),
             mic,
@@ -1672,7 +1675,7 @@ class MainWindow(QMainWindow):
 
         row = QHBoxLayout()
         row.setSpacing(8)
-        self._mute_btn = IconButton("mic", 38, "MIC ACTIVE", "GREEN")
+        self._mute_btn = IconButton("mic", 38, "MIC ACTIVE", "RED")
         self._mute_btn.setToolTip("Mute or unmute the microphone  [F4]")
         self._mute_btn.clicked.connect(self._toggle_mute)
         self._style_mute_btn()
@@ -1705,7 +1708,11 @@ class MainWindow(QMainWindow):
             return b
 
         _btn("◉  GEMINI CHAT + LIVE", self._open_providers, self._BTN_PRI)
-        _btn("⊞  CREATE DESKTOP SHORTCUT", self._create_desktop_shortcut)
+        if hasattr(self, "_open_local_actions"):
+            local = _btn("LOCAL APPS + FILES", self._open_local_actions)
+            local.setToolTip("Open a registered app or browse local text files · /desktop")
+        else:
+            _btn("⊞  CREATE DESKTOP SHORTCUT", self._create_desktop_shortcut)
         self._autostart_btn = _btn("◉  AUTO-START: OFF", self._toggle_autostart)
         _btn("⚙  CUSTOMISE ASSISTANT", self._open_customize)
         _btn("🎧  AUDIO DEVICES", self._open_audio_devices)
@@ -3221,7 +3228,7 @@ class MainWindow(QMainWindow):
         if self._muted:
             self._mute_btn.set_look("mic_off", "MIC MUTED", "MUTED_C")
         else:
-            self._mute_btn.set_look("mic", "MIC ACTIVE", "GREEN")
+            self._mute_btn.set_look("mic", "MIC ACTIVE", "RED")
         self._refresh_status_strip()
 
     def _send(self):
