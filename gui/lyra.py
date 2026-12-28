@@ -11,6 +11,7 @@ from gui.style import hud_font
 from gui.widgets import IconButton
 from gui.lyra_review import Review
 from gui.lyra_volume import VoiceVolume
+from gui.lyra_preview import VoicePreview
 from core import lyra_context as context
 from gui.lyra_call import Call,choose_devices
 from gui.lyra_wake import Wake
@@ -239,6 +240,7 @@ class Hud(MainWindow):
         self._voice_control.save_failed.connect(lambda:self._log.append_log(
             "SYS: Voice volume changed for this session. Could not save the setting."))
         self._cmd_panel.body.addWidget(self._voice_control)
+        self._preview=VoicePreview(self)
         self._mute_btn.setToolTip("Gemini setup / end call · F4")
         self.hud._tmr.setInterval(40)
         self.restore_access()
@@ -299,6 +301,7 @@ class Hud(MainWindow):
         self._wake_sleep_btn.hide()
 
     def _toggle_wake_word(self):
+        self._preview.stop()
         if isinstance(self.call,Wake):
             self.call.end()
             return
@@ -395,6 +398,7 @@ class Hud(MainWindow):
         self._log.append_log("SYS: Local mode. No new requests will be sent.")
 
     def disconnect_ai(self):
+        self._preview.stop()
         if self.call:
             self.call.end()
         if self.chat_job:
@@ -429,6 +433,7 @@ class Hud(MainWindow):
             self._start_live()
 
     def _start_live(self,extra="",voice_notes=False):
+        self._preview.stop()
         self._persona_fade.finish()
         grant=api.Grant(self.digest,api.LIVE,live_persona(self._assistant_name),monotonic()+900,True,extra,voice_notes)
         self.call=Call(self,grant)
@@ -438,7 +443,9 @@ class Hud(MainWindow):
         self.call.start()
 
     def _do_interrupt(self):
-        if self.call:
+        if self._preview.panel is not None:
+            self._preview.stop()
+        elif self.call:
             self.call.interrupt()
         elif self.pending:
             self.disconnect_ai()
@@ -447,6 +454,7 @@ class Hud(MainWindow):
     def _open_customize(self):
         super()._open_customize()
         overlay=self._customize_overlay
+        self._preview.attach(overlay)
         overlay._name_input.setReadOnly(True)
         overlay._name_input.setToolTip("Select Lyra or Hades using the top-left name")
 
@@ -495,6 +503,7 @@ class Hud(MainWindow):
         if not hasattr(self,"_expiry"):
             return
         if event.type()==QEvent.Type.WindowStateChange and self.isMinimized():
+            self._preview.stop()
             if self.call:
                 self.call.end()
             self.hud._tmr.stop()

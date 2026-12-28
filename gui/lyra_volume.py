@@ -51,6 +51,9 @@ class VoiceVolume(QWidget):
         self.select(name)
         self.slider.valueChanged.connect(self._changed)
 
+    def level_for(self, name):
+        return self._levels[name]
+
     def select(self, name):
         role = config.live_persona(name)
         self._name = role.name

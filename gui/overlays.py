@@ -286,7 +286,9 @@ class CustomizeOverlay(QWidget):
     """Floating overlay — change assistant name, user name, UI colour and voice."""
 
     saved = pyqtSignal(str, str, str, str)   # assistant_name, user_name, ui_color, voice
-    _OW, _OH = 400, 588
+    preview_closed = pyqtSignal()
+    preview_hint = "Google samples  ·  Online  ·  No mic or API key"
+    _OW, _OH = 412, 606
 
     def __init__(self, assistant_name="LYRA", user_name="",
                  ui_color=DEFAULT_UI_COLOR, parent=None):
@@ -300,8 +302,8 @@ class CustomizeOverlay(QWidget):
             }}
         """)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(24, 18, 24, 18)
-        lay.setSpacing(8)
+        lay.setContentsMargins(22, 14, 22, 14)
+        lay.setSpacing(6)
 
         def _lbl(txt, fs=9, bold=False, color=C.PRI, align=Qt.AlignmentFlag.AlignCenter):
             w = QLabel(txt); w.setAlignment(align)
@@ -342,6 +344,7 @@ class CustomizeOverlay(QWidget):
         lay.addWidget(_lbl("GEMINI LIVE   /   NEXT CALL", 9, True))
         voice_row = QHBoxLayout()
         self.voice_pickers = {}
+        self.preview_buttons = {}
         lyra = live_persona(LYRA.name)
         hades = live_persona(HADES.name)
         for role, base in ((lyra, LYRA), (hades, HADES)):
@@ -369,9 +372,26 @@ class CustomizeOverlay(QWidget):
             label.setBuddy(picker)
             column.addWidget(label)
             column.addWidget(picker)
+            preview = QPushButton("▶  PREVIEW")
+            preview.setAccessibleName(f"Preview {role.name.title()} voice")
+            preview.setToolTip("Play a public Google AI Studio clip from gstatic.com. Live delivery may differ.")
+            preview.setFont(hud_font(9, QFont.Weight.Bold))
+            preview.setFixedHeight(28)
+            preview.setCursor(Qt.CursorShape.PointingHandCursor)
+            preview.setStyleSheet(f"""
+                QPushButton {{color: {C.PRI}; background: {C.PRI_GHO};
+                    border: 1px solid {C.PRI_DIM}; border-radius: 3px;}}
+                QPushButton:hover, QPushButton:focus {{color: {C.TEXT}; border-color: {C.PRI};}}
+            """)
+            column.addWidget(preview)
+            self.preview_buttons[role.name] = preview
             voice_row.addLayout(column, 1)
             self.voice_pickers[role.name] = picker
         lay.addLayout(voice_row)
+        self.preview_status = _lbl(self.preview_hint, 9, color=C.TEXT_MED)
+        self.preview_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview_status.setWordWrap(True)
+        lay.addWidget(self.preview_status)
         self.sir = QCheckBox("Use “sir” occasionally  ·  both assistants")
         self.sir.setFont(hud_font(9))
         self.sir.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
@@ -451,6 +471,10 @@ class CustomizeOverlay(QWidget):
         cancel_btn.clicked.connect(self._cancel)
         btn_row.addWidget(cancel_btn)
         lay.addLayout(btn_row)
+
+    def hideEvent(self, event):
+        self.preview_closed.emit()
+        super().hideEvent(event)
 
     # ── colour flow ──────────────────────────────────────────────────────────
     def _set_color(self, hx: str, update_wheel: bool = True, preview: bool = True):

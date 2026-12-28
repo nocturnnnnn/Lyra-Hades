@@ -15,7 +15,11 @@ A personal voice assistant for Arch Linux and Hyprland, built on [Mark-LVIII](ht
 
 Click the name in the upper-left corner to switch. Changing personalities ends an active call. Each personality remembers its own playback volume, starting at 55%.
 
-In **Setup → Customise Assistant**, choose a Gemini Live voice for each personality and click **Apply Changes**. Suggestions appear first, followed by the remaining [Live presets](https://docs.cloud.google.com/gemini/platform/models/live-api/configure-language-voice). Saving makes no request. Start the next call with **F4** to hear your choice. Hades asks for a calm British delivery in English. The accent can vary by voice and model.
+In **Setup → Customise Assistant**, select a preset under either name and press **Preview**. The sample plays at that personality’s volume. Use **Stop** or **Esc** to interrupt it. Changing the selection stops the clip and leaves your saved voice alone until you choose **Apply Changes**.
+
+Preview fetches a short public recording from Google AI Studio (`www.gstatic.com`) on demand. It needs internet for uncached voices, uses no API key or Gemini quota, and keeps up to eight clips in RAM. No microphone, conversation, or profile data is sent. End Live or wake listening before previewing.
+
+Press **F4** to hear your saved choice in a call. The [Live presets](https://docs.cloud.google.com/gemini/platform/models/live-api/configure-language-voice) can sound different in conversation. Hades requests a calm British delivery in English.
 
 Both assistants can use “sir” occasionally. Turn this off in the same panel to skip the title. Gemini receives a style instruction with your chat or call. This setting does not send your local name or profile.
 
