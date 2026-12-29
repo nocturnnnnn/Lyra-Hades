@@ -1,12 +1,15 @@
-"""One-use, reviewed Hades reasoning and Python edit requests."""
+"""User-selected local context, reviewed provider requests and reversible patches."""
 import json
 from pathlib import Path
+from threading import Event
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QSignalBlocker
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout,
-                             QLabel, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout)
+                             QLabel, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout,
+                             QListWidget, QTreeWidget, QTreeWidgetItem, QSplitter, QWidget)
 
 from core import hades_project as project, hades_routes as routes
+from core import hades_patch as patches, hades_runner as runner
 from core.personas import HADES, persona
 from gui.lyra_workers import bridge
 from gui.style import mono_font, hud_font
@@ -63,19 +66,26 @@ def review(parent, action, scope, contents, check=""):
 class CodeDesk(QDialog):
     def __init__(self, home, draft=""):
         super().__init__(home)
-        self.setWindowTitle("Hades · Code & reasoning")
-        self.resize(735, 580)
+        self.setWindowTitle("Hades Code 2.0 · Project workspace")
+        self.resize(1040, 690)
         self.setStyleSheet(f"""
             QDialog {{ background:{C.BG}; }}
             QLabel, QCheckBox {{ color:{C.TEXT}; }}
-            QPlainTextEdit, QLineEdit, QPushButton, QComboBox, QAbstractItemView {{
+            QTreeWidget, QListWidget, QPlainTextEdit, QLineEdit, QPushButton, QComboBox, QAbstractItemView {{
                 color:{C.TEXT}; background:{C.BAR_BG}; padding:6px;
                 border:1px solid {C.BORDER}; border-radius:4px; }}
+            QTreeWidget::item, QListWidget::item {{ min-height:22px; }}
+            QTreeWidget::item:selected, QListWidget::item:selected {{ background:{C.BORDER}; }}
+            QTreeWidget::indicator:unchecked {{border:1px solid {C.TEXT_DIM};background:{C.BG}}}
+            QTreeWidget::indicator:checked {{border:1px solid {C.PRI};background:{C.PRI}}}
+            QSplitter::handle {{background:{C.BORDER};}}
             QPushButton:focus, QPushButton:hover, QLineEdit:focus, QPlainTextEdit:focus {{
                 border-color:{C.PRI}; }}
             QPushButton:disabled {{ color:{C.TEXT_DIM}; }}
             QPushButton#send {{ background:{C.PRI}; color:{C.BG}; }}""")
-        self.root = self.source = self.proposed = self.undo_text = self.job = None
+        self.root = self.proposed = self.undo_text = self.job = self.scan_job = None
+        self.files = ()
+        self.test_stop = None
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 16, 18, 16)
         box.setSpacing(9)
@@ -88,33 +98,79 @@ class CodeDesk(QDialog):
             self.models.addItem(f"{route.label}   ·   {route.model}")
         self.settings = button("Key settings", self.keys)
         row(box, title, self.models, self.settings)
-        box.addWidget(label("Separate from Gemini. Review before sending. "
-                            "No history, voice, saved memory or automatic retries."))
         self.folder = button("Choose project", self.choose_root)
-        self.open = button("Select Python file", self.choose_file)
-        self.detach = button("Detach", lambda: self.attach(None))
-        self.check = button("Check syntax", self.check_source)
-        row(box, self.folder, self.open, self.detach, self.check)
-        self.target = label("Question only · no file selected")
-        box.addWidget(self.target)
+        self.open = button("Add file…", self.choose_file)
+        self.check = button("Check Python", self.check_source)
+        self.tests = button("Run tests…", self.run_tests)
+        self.tests.setToolTip("Select a top-level test_*.py file and the Python modules it imports.")
+        row(box, self.folder, self.open, self.check, self.tests)
+        panes = QSplitter(Qt.Orientation.Horizontal)
+        panes.setChildrenCollapsible(False)
+        box.addWidget(panes, 1)
+        side, editor = QWidget(), QWidget()
+        panes.addWidget(side)
+        panes.addWidget(editor)
+        side.setMinimumWidth(252)
+        editor.setMinimumWidth(430)
+        left, right = QVBoxLayout(side), QVBoxLayout(editor)
+        left.setContentsMargins(0, 0, 10, 0)
+        right.setContentsMargins(10, 0, 0, 0)
+        panes.setSizes([295,660])
+        self.path = label("LOCAL   /   No project")
+        self.path.setStyleSheet(f"color:{C.PRI}")
+        left.addWidget(self.path)
+        self.query = QLineEdit()
+        self.query.setMaxLength(100)
+        self.query.setPlaceholderText("Search path or text…")
+        self.query.setAccessibleName("Search this project locally")
+        self.query.returnPressed.connect(self.search)
+        self.find = button("Search", self.search)
+        row(left, self.query, self.find)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setIndentation(13)
+        self.tree.setAccessibleName("Local project files, check to include")
+        self.tree.itemChanged.connect(self.choose_item)
+        left.addWidget(self.tree, 3)
+        self.scan_status = label("Search stays on this device.")
+        left.addWidget(self.scan_status)
+        self.target = label("Selected   ·   0 / 6")
+        self.target.setToolTip("Select up to 6 files, 12,000 bytes each, 36,000 bytes total.")
+        self.target.setStyleSheet(f"color:{C.PRI}")
+        left.addWidget(self.target)
+        self.chosen = QListWidget()
+        self.chosen.setAccessibleName("Selected context")
+        self.chosen.currentRowChanged.connect(self.inspect_selected)
+        self.chosen.itemClicked.connect(lambda item: self.inspect_selected(self.chosen.row(item)))
+        left.addWidget(self.chosen, 2)
+        self.detach = button("Remove", self.detach_file)
+        self.clear = button("Clear", lambda: self.attach(None))
+        row(left, self.detach, self.clear)
+        right.addWidget(label("Review every send. Only the task and selected source go to this provider. "
+                              "No history, memory, voice or automatic retries."))
         self.task = QPlainTextEdit()
         self.task.setAccessibleName("Hades task")
-        self.task.setPlaceholderText("Ask a technical question or describe one change to a selected file…")
+        self.task.setPlaceholderText("Ask a question or describe a change across the selected files…")
         self.task.setPlainText(draft)
         self.task.setMaximumHeight(106)
-        box.addWidget(self.task, 1)
+        right.addWidget(self.task, 1)
+        self.views = QComboBox()
+        self.views.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.views.setAccessibleName("Review plan and individual changes")
+        self.views.currentIndexChanged.connect(self.show_diff)
+        right.addWidget(self.views)
         self.status = label("Ready · keys stay in the desktop keyring")
         self.status.setAccessibleName("Task status")
-        box.addWidget(self.status)
+        right.addWidget(self.status)
         self.result = QPlainTextEdit()
         self.result.setReadOnly(True)
         self.result.setFont(mono_font(10))
         self.result.setAccessibleName("Hades response, local source or proposed diff")
         self.result.setPlaceholderText("Selected source, plan, diff and local check results appear here.")
-        box.addWidget(self.result, 3)
+        right.addWidget(self.result, 3)
         self.close_btn = button("Close", self.reject)
-        self.restore = button("Undo edit", lambda: self.write(True))
-        self.apply = button("Review edit", lambda: self.write(False))
+        self.restore = button("Undo patch", lambda: self.write(True))
+        self.apply = button("Review patch", lambda: self.write(False))
         self.send = button("Review request", self.ask)
         self.send.setObjectName("send")
         self.fallback = button("Review GLM Free", self.offer)
@@ -135,7 +191,10 @@ class CodeDesk(QDialog):
                 and persona(home._assistant_name) is HADES and not home.call and not home.pending)
 
     def changed(self):
+        if self.proposed:
+            self.result.clear()
         self.proposed = None
+        self.views.clear()
         self.fallback.hide()
         self.refresh()
 
@@ -144,14 +203,24 @@ class CodeDesk(QDialog):
         for widget in (self.models, self.settings, self.folder, self.task):
             widget.setEnabled(idle)
         self.open.setEnabled(idle and self.root is not None)
-        self.detach.setEnabled(idle and self.source is not None)
-        self.check.setEnabled(idle and self.source is not None)
+        for control in (self.tree, self.find, self.query):
+            control.setEnabled(idle and self.root is not None)
+        self.views.setVisible(self.proposed is not None)
+        self.detach.setEnabled(idle and bool(self.files))
+        self.clear.setEnabled(idle and bool(self.files))
+        self.chosen.setEnabled(idle and bool(self.files))
+        self.check.setEnabled(idle and any(s.path.suffix == ".py" for s in self.files))
+        self.tests.setText("Cancel tests" if self.test_stop else "Run tests…")
+        self.tests.setEnabled((idle and bool(self.files)) or self.test_stop is not None)
         self.apply.setEnabled(idle and self.proposed is not None)
         self.restore.setEnabled(idle and self.undo_text is not None)
         self.send.setEnabled(idle and bool(self.task.toPlainText().strip()))
         self.close_btn.setText("Close" if idle else "Cancel and close")
 
     def cancel(self, *_):
+        if self.test_stop:
+            self.test_stop.set()
+        self.stop_search()
         if self.job:
             self.job.cancel()
             self.job = None
@@ -211,43 +280,145 @@ class CodeDesk(QDialog):
         self.refresh()
 
     def choose_root(self):
-        name = QFileDialog.getExistingDirectory(self, "Choose one project", str(Path.home()),
+        if self.job or not self.current():
+            return
+        name = QFileDialog.getExistingDirectory(self, "Choose an owned project", str(Path.home()),
                                                QFileDialog.Option.DontResolveSymlinks)
         if name:
             try:
                 self.root = project.project(name)
+                self.stop_search()
+                self.undo_text = None
+                self.query.clear()
+                self.path.setText("LOCAL   /   " + self.root.name[:38])
+                self.path.setToolTip(str(self.root))
                 self.attach(None)
-            except (OSError, ValueError, routes.Problem):
+                self.search()
+            except (OSError, ValueError, RuntimeError, routes.Problem):
                 self.status.setText("Choose an accessible project folder you own, without links.")
 
-    def choose_file(self):
-        name, _ = QFileDialog.getOpenFileName(self, "Choose source", str(self.root), "Python (*.py)",
-                                              options=QFileDialog.Option.DontResolveSymlinks)
-        if name:
-            self.attach(None)
+    def stop_search(self):
+        if self.scan_job:
+            self.scan_job.cancel()
+            self.scan_job = None
+            self.find.setText("Search")
+            self.scan_status.setText("Search cancelled.")
+
+    def search(self):
+        if not self.root or self.job or not self.current():
+            return
+        if self.scan_job:
+            self.stop_search()
+            return
+        root, query = self.root, self.query.text()
+
+        def scan(box):
             try:
-                self.attach(project.inspect(self.root, Path(name)))
-            except routes.Problem as error:
-                self.status.setText(str(error))
-            except (OSError, ValueError):
-                self.status.setText("Cannot safely read this file. Choose regular UTF-8 source without links.")
+                items, limited = project.search(root, query, box.stop)
+                box.post(items, f"{len(items)} files · " + ("limit reached" if limited else "local only"))
+            except (OSError, ValueError, RuntimeError, routes.Problem):
+                box.post([], "Scan failed. Check folder and ignore rules.")
+
+        self.tree.clear()
+        self.find.setText("Cancel")
+        self.scan_status.setText("Checking local files…")
+        self.scan_job = bridge().submit("Project", scan, self.show_tree)
+
+    def show_tree(self, rows, message):
+        self.scan_job = None
+        self.find.setText("Search")
+        self.scan_status.setText(message)
+        tree = self.tree
+        folders = {"": tree.invisibleRootItem()}
+        with QSignalBlocker(tree):
+            for rel, line in rows:
+                parent = ""
+                *parts, leaf = rel.split("/")
+                for part in parts:
+                    key = parent + part + "/"
+                    if key not in folders:
+                        folders[key] = QTreeWidgetItem(folders[parent], [part])
+                    parent = key
+                item = QTreeWidgetItem(folders[parent], [leaf + (f"   ·   L{line}" if line else "")])
+                item.setData(0, Qt.ItemDataRole.UserRole, rel)
+                item.setToolTip(0, rel)
+            tree.expandToDepth(1 if not self.query.text() else 8)
+        self.sync_checks()
+
+    def sync_checks(self):
+        names = {s.name for s in self.files}
+        with QSignalBlocker(self.tree):
+            for item in self.tree.findItems("*", Qt.MatchFlag.MatchWildcard | Qt.MatchFlag.MatchRecursive):
+                rel = item.data(0, Qt.ItemDataRole.UserRole)
+                if rel:
+                    item.setCheckState(0, Qt.CheckState.Checked if rel in names else Qt.CheckState.Unchecked)
+
+    def choose_item(self, item, *_):
+        name = item.data(0, Qt.ItemDataRole.UserRole)
+        if not name or self.job:
+            return
+        if item.checkState(0) == Qt.CheckState.Checked:
+            self.add_path(self.root / name)
+        else:
+            self.set_files(tuple(s for s in self.files if s.name != name))
+
+    def choose_file(self):
+        if self.job or not self.root or not self.current():
+            return
+        name, _ = QFileDialog.getOpenFileName(self, "Choose source", str(self.root),
+            "Source ("+" ".join("*"+ext for ext in sorted(project.EXTENSIONS))+")",
+            options=QFileDialog.Option.DontResolveSymlinks)
+        if name:
+            self.add_path(Path(name))
+
+    def add_path(self, path):
+        try:
+            self.attach(project.inspect(self.root, path))
+        except routes.Problem as error:
+            self.status.setText(str(error))
+        except (OSError, ValueError, RuntimeError):
+            self.status.setText("Cannot safely read this file. Select regular UTF-8 source without links.")
+        self.sync_checks()
 
     def attach(self, source):
-        self.source = source
-        self.undo_text = None
-        self.target.setText(str(source.path) if source else f"Project · {self.root} · no file attached")
-        self.result.setPlainText(source.text if source else "")
-        self.status.setText("Local preview · the next review shows exactly what would be sent.")
+        files = () if not source else tuple(s for s in self.files if s.path != source.path) + (source,)
+        self.set_files(project.selection(files) if files else ())
+
+    def detach_file(self):
+        index = self.chosen.currentRow()
+        if 0 <= index < len(self.files):
+            self.set_files(self.files[:index] + self.files[index+1:])
+
+    def set_files(self, files):
+        self.files = files
         self.changed()
+        self.result.clear()
+        self.target.setText(f"Selected   ·   {len(files)} / 6   ·   {sum(len(s.text.encode()) for s in files):,} B")
+        self.chosen.clear()
+        for src in files:
+            self.chosen.addItem(src.name)
+            self.chosen.item(self.chosen.count()-1).setToolTip(src.name)
+        self.chosen.setCurrentRow(len(files)-1)
+        self.sync_checks()
+        self.status.setText("Local preview · check files to share up to 36,000 bytes.")
+
+    def inspect_selected(self, index):
+        if not self.job and 0 <= index < len(self.files):
+            self.views.setCurrentIndex(-1)
+            self.result.setPlainText(self.files[index].text)
 
     def check_source(self):
         try:
-            self.source.current()
-            project.test(self.source.path, self.source.text)
-            self.status.setText("Python syntax passed · no project code ran.")
+            checked = 0
+            for src in self.files:
+                if src.path.suffix == ".py":
+                    src.current()
+                    project.test(src.path, src.text)
+                    checked += 1
+            self.status.setText(f"Python syntax passed on {checked} · no project code ran.")
         except routes.Problem as error:
             self.status.setText(str(error))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             self.status.setText("Check failed. Reselect the source.")
 
     def offer(self):
@@ -257,9 +428,11 @@ class CodeDesk(QDialog):
     def ask(self):
         if self.job or not self.current():
             return
-        route, task, snapshot = self.route, self.task.toPlainText(), self.source
-        source = snapshot.text if snapshot else ""
+        route, task, snapshot = self.route, self.task.toPlainText(), self.files
+        source = tuple((src.name, src.text) for src in snapshot) or ""
         try:
+            for src in snapshot:
+                src.current()
             body = routes.payload(route, task, source)
             scope = (f"{route.label} · {route.model}" + (" via Decart" if route is routes.GLM else "")
                      + "\nThe provider may store or process this request. Inspect the full body below. "
@@ -268,10 +441,10 @@ class CodeDesk(QDialog):
                      if route is routes.GROQ else "I approve this one request to OpenRouter and Decart.")
             if not review(self, "Send once", scope, json.dumps(body, indent=2, ensure_ascii=False), check):
                 return
-            if not self.current() or task != self.task.toPlainText() or snapshot is not self.source or route is not self.route:
+            if not self.current() or task != self.task.toPlainText() or snapshot is not self.files or route is not self.route:
                 return
-            if snapshot:
-                snapshot.current()
+            for src in snapshot:
+                src.current()
         except routes.Problem as error:
             self.status.setText(str(error))
             return
@@ -292,6 +465,7 @@ class CodeDesk(QDialog):
 
         self.changed()
         self.result.clear()
+        self.stop_search()
         self.status.setText(f"{route.label} · {route.model} · waiting for reply…")
         self.job = bridge().submit("Code", work, self.receive)
         self.refresh()
@@ -311,34 +485,91 @@ class CodeDesk(QDialog):
         self.result.setPlainText(message)
         if edit:
             try:
-                self.source.current()
-                self.proposed = self.source.draft(*edit)
-                self.result.appendPlainText("\nLocal diff · syntax passed\n" + self.source.diff(self.proposed))
+                self.proposed = patches.propose(self.files, message, edit)
+                self.views.addItem("Plan and all changes")
+                for src, _ in self.proposed.changes:
+                    self.views.addItem("Diff   /   " + src.name)
+                count = len(self.proposed.changes)
+                self.status.setText(f"{route.label} · {route.model} · {count} proposed "
+                                    + ("change" if count == 1 else "changes"))
                 self.refresh()
             except routes.Problem as error:
                 self.status.setText(str(error))
             except (OSError, ValueError, RecursionError):
                 self.status.setText("Proposal could not be verified. Nothing applied.")
 
+    def show_diff(self, index):
+        if self.proposed and index >= 0:
+            self.result.setPlainText(self.proposed.detail(index-1) if index else self.proposed.review())
+
     def write(self, undo):
-        source = self.source
-        text = self.undo_text if undo else self.proposed
-        if text is None or not self.current() or self.job:
+        patch = self.undo_text if undo else self.proposed
+        if not patch or not self.current() or self.job:
             return
-        action = "Undo edit" if undo else "Apply edit"
-        if not review(self, action, f"{source.path}\nOnly this file changes. Syntax checks do not verify behavior. "
-                      "Undo expires on close, another edit or file selection.", source.diff(text)):
-            return
-        if not self.current() or self.source is not source:
-            return
+        action = "Undo patch" if undo else "Apply patch"
         try:
-            saved = source.write(text, approved=True, undo=undo)
-            self.attach(saved)
-            self.undo_text = None if undo else source.text
-            self.status.setText("Original bytes restored." if undo else
-                                "Saved and read back · syntax passed · no project code executed.")
+            patch.verify()
+            contents = patch.review()
+            scope = ("All listed files will be replaced individually. "
+                     "Check every diff. Rollback is best effort. Undo expires on another write, project change or close.")
+            if not review(self, action, scope, contents, "I reviewed every file and approve these exact changes."):
+                return
+            if (not self.current() or self.job or patch is not (self.undo_text if undo else self.proposed)
+                    or self.root != patch.files[0].root):
+                return
+            files, inverse = patch.apply(patches.digest(contents))
+            self.undo_text = inverse
+            self.set_files(files)
+            self.status.setText("Original bytes restored and read back." if undo else
+                                "Changes saved and read back. No project code executed.")
         except routes.Problem as error:
             self.status.setText(str(error))
         except (OSError, ValueError, RecursionError):
-            self.status.setText("Unable to verify the edit. Inspect the file before retrying.")
+            self.status.setText("Could not verify these files. Inspect and reselect before retrying.")
         self.refresh()
+
+    def run_tests(self):
+        if self.test_stop:
+            self.test_stop.set()
+            self.tests.setEnabled(False)
+            self.status.setText("Stopping isolated tests…")
+            return
+        if not self.current() or self.job or not self.files:
+            return
+        try:
+            run = runner.Run(self.files)
+        except (routes.Problem, OSError) as error:
+            self.test_result(None, str(error) if isinstance(error, routes.Problem) else runner.MANUAL)
+            return
+        contents = run.review()
+        if (not review(self, "Run isolated tests", "Python unittest discovery on the selected snapshots.",
+                       contents, "These tests and imports execute code. Run this set once.")
+                or not self.current() or self.files != run.files or self.job):
+            run.close()
+            return
+
+        self.stop_search()
+        self.test_stop = stop = Event()
+
+        def work(box):
+            try:
+                box.post(*run.run(patches.digest(contents), stop))
+            except routes.Problem as error:
+                box.post(None, str(error))
+            except Exception:
+                box.post(None, "Isolated test failed to start or finish. No host retry.")
+
+        self.status.setText("Running selected tests in isolation…")
+        self.job = bridge().submit("Tests", work, self.test_result)
+        self.refresh()
+
+    def test_result(self, code, output):
+        self.test_stop = None
+        self.job = None
+        self.refresh()
+        if not self.current():
+            return
+        self.views.setCurrentIndex(-1)
+        self.status.setText("Test runner stopped" if code is None else
+                            f"Isolated unittest · exit {code} · untrusted output")
+        self.result.setPlainText(output)

@@ -82,7 +82,7 @@ The local browser checks up to 512 entries per directory, to a depth of 24 folde
 
 The AMD reading uses [Linux amdgpu counters](https://docs.kernel.org/gpu/amdgpu/thermal.html). The integrated 660M label requires both the Rembrandt device ID and [Ryzen 5 6600H](https://www.amd.com/en/support/downloads/drivers.html/processors/ryzen/ryzen-6000-series/amd-ryzen-5-6600h.html). Driver VRAM is distinct from all shared system memory.
 
-## Hades Code · optional preview
+## Hades Code 2.0 · project workspace
 
 Switch to **Hades → Code** or type `/code` followed by a question. This workspace has its own model selection and shares the OpenRouter key with optional GLM chat. No Gemini key is needed for Code. Closing the workspace discards its current task and undo state.
 
@@ -90,14 +90,28 @@ Switch to **Hades → Code** or type `/code` followed by a question. This worksp
 2. **Review request** shows the body for `openai/gpt-oss-120b`. Inspect it, check the consent box and choose **Send once**. A provider may process or retain shared content. Local memory, chat history, credentials for other services and Live audio are excluded.
 3. Optionally select OpenRouter in the Code dropdown and save a separate [OpenRouter key](https://openrouter.ai/keys) there. After a quota or availability failure, **Review GLM Free** offers a separate request. You can decline. Hades rechecks the [GLM 5.3 Free endpoint](https://openrouter.ai/api/v1/models/z-ai/glm-5.3:free/endpoints) before sending. Only `z-ai/glm-5.3:free` via `decart/fp4` is allowed, with zero price caps, tool support required and provider fallback disabled. Missing or changed eligibility blocks the request. No paid credits are required. **Forget key** removes the selected provider's local key.
 
-### Review one Python change
+### Find code and review a request
 
-Choose an owned project under your home folder and select one existing UTF-8 Python file with LF line endings, up to 12,000 bytes. The whole selected file goes into the request preview. Secret checks can miss private data, so review the source yourself. Ask for one targeted change. Hades may answer in prose or propose a replacement. The app builds the diff locally. **Review edit** requires a separate approval before writing. Changed originals invalidate the proposal.
+1. **Choose project** opens a folder you own under your home directory. Search paths or file contents locally using a literal phrase. The tree shows relative paths and the first matching line number. **Cancel** stops a scan.
+2. Check files in the tree or use **Add file**. Inspect each selected snapshot before sharing. The limit is six existing files, 12,000 bytes per file and 36,000 bytes total. Use non-executable UTF-8 files with LF endings. Supported formats include Python, JavaScript, TypeScript, HTML, CSS, Java, C/C++, Go, Rust, JSON and Markdown.
+3. Enter the task and choose **Review request**. The outbound body includes the relative paths and complete contents of selected files. The tree, search queries, home path and unselected files stay local. Check for private data before **Send once**. Filters can miss secrets. Each change of provider needs a fresh review.
 
-After applying, the app reads the file back and checks Python syntax. **Undo edit** restores the previous content after confirmation, until the next edit, file selection or close. No project scripts, test commands, shell or dependency installers run. A syntax check does not establish correct behavior.
+Search stops after two seconds, 3,000 entries, roughly 2 MB of source or 180 results. It skips links, special files, hidden folders, common caches, binary data and suspected private material. It checks a conservative subset of nested `.gitignore` rules and does not re-include negated paths. **Limit reached** means results are partial. Select a narrower folder or use **Add file** for a known path.
+
+### Inspect, apply and undo
+
+Hades can answer in prose or propose one unique replacement per selected file. Use the dropdown to inspect the plan and each diff. **Review patch** shows the project, paths, sizes, before and after hashes, and all changes. Read the complete proposal before approving it. Automated checks reject malformed and high-risk patterns but cannot establish that code is safe.
+
+Hades checks all source snapshots again, writes one file at a time using atomic replacement, then verifies the saved contents. If a write fails it attempts to restore previously changed files. Avoid concurrent editing. A multi-file update can be interrupted, and rollback can be incomplete. Inspect any paths flagged by Hades. **Undo patch** asks before restoring the whole last change and refuses stale snapshots. Undo is kept in memory until another write, a project change or closing Code. There is no file creation, deletion or rename action.
+
+### Check behavior locally
+
+**Check Python** checks syntax without executing project code. For a functional check, select only Python files including a top-level `test_*.py` and its required modules. **Run tests** shows the exact argument list, working directory, limits and source snapshots. Approving executes Python code, including imports. Only run code you trust. Use **Cancel tests** to stop it.
+
+The runner uses Bubblewrap on Linux and standard-library unittest discovery. It runs in a new network and process namespace with read-only copies of selected files under `/project`, system runtime libraries, a cleared environment and a temporary 4 MiB scratch area. The real project and home are not mounted. Limits include six seconds elapsed, three CPU seconds, 192 MiB address space and 16 KiB of output. There is no package installation, model-triggered execution or automatic host retry. If isolation is unavailable, any manual command shown is for review in a separate sandbox. An exit code describes that run only. Inspect the number of tests and the untrusted output before drawing conclusions.
 
 ## Milestones
 
 - Live action review adds per-call voice proposals, role-colored orbs, a separate mic indicator and improved handling of buffered replies. Synthetic audio and simulated connection tests cover both dashboards. Real-room echo, speech recognition and provider timing need live testing.
 - [Interruptible voice alpha](https://github.com/nocturnnnnn/Lyra-Hades/milestone/1) shipped with the reactive dashboard and per-voice volume. Real-room echo handling still needs field checks.
-- Hades Code adds reviewed provider routing and single-file changes. Its checks use simulated provider replies, isolated Qt sessions and public model metadata. Authenticated inference and edits to real projects remain unverified.
+- Hades Code 2.0 adds local project search, selected multi-file requests, reviewed patches, whole-patch undo and isolated Python tests. The desktop flow was tested with simulated providers and disposable projects. Authenticated provider responses still need a user trial.

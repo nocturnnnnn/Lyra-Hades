@@ -92,11 +92,70 @@ PROPOSAL = {"type": "function", "function": {
         "required": ["plan", "find", "replace"], "additionalProperties": False}}}
 
 
+def _patch_tool(names):
+    props = PROPOSAL["function"]["parameters"]["properties"]
+    edit = {"type": "object", "additionalProperties": False,
+            "required": ["path", "find", "replace"],
+            "properties": {"path": {"type": "string", "enum": names},
+                           "find": props["find"], "replace": props["replace"]}}
+    return {"type": "function", "function": {
+        "name": "propose_patch", "description": "One exact replacement per changed file for review only.",
+        "parameters": {"type": "object", "required": ["plan", "edits"], "additionalProperties": False,
+                       "properties": {"plan": props["plan"], "edits": {"type": "array", "minItems": 1,
+                                      "maxItems": len(names), "items": edit}}}}}
+
+
+def _unique(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError
+    return dict(pairs)
+
+
+def _proposal(call, source):
+    fn = call["function"]
+    if call["type"] != "function" or type(fn["arguments"]) is not str:
+        raise ValueError
+    data = json.loads(fn["arguments"], object_pairs_hook=_unique)
+    if type(data) is not dict or type(data.get("plan")) is not str or not 1 <= len(data["plan"].strip()) <= 1500:
+        raise ValueError
+    plan = data["plan"]
+    safe_text(plan)
+    if isinstance(source, tuple) and len(source) > 1:
+        if (fn["name"] != "propose_patch" or set(data) != {"plan","edits"}
+                or type(data["edits"]) is not list or not 1 <= len(data["edits"]) <= len(source)):
+            raise ValueError
+        remaining = {path for path, _ in source}
+        edits = []
+        for item in data["edits"]:
+            if (type(item) is not dict or set(item) != {"path","find","replace"}
+                    or any(type(v) is not str for v in item.values()) or item["path"] not in remaining):
+                raise ValueError
+            remaining.remove(item["path"])
+            edits.append((item["path"],item["find"],item["replace"]))
+        return plan, tuple(edits)
+    if (fn["name"] == "propose_edit" and set(data) == {"plan","find","replace"}
+            and all(type(v) is str for v in data.values())):
+        return plan, (data["find"], data["replace"])
+    raise ValueError
+
+
 def payload(route, question, source="", *, chat_role=None):
     check_route(route)
     safe_text(question)
-    if len(question) > 3000 or len(source.encode()) > 12000:
-        raise Problem("Limit the task to 3,000 characters and the Python file to 12,000 bytes.")
+    if len(question) > 3000:
+        raise Problem("Limit the task to 3,000 characters.")
+    if isinstance(source, tuple):
+        from core.hades_project import MAX_FILES, MAX_BYTES, MAX_TOTAL
+        if (not 1 <= len(source) <= MAX_FILES or len(dict(source)) != len(source)
+                or sum(len(text.encode()) for _, text in source) > MAX_TOTAL):
+            raise Problem("Too many files or context too large.")
+        for path, text in source:
+            safe_text(path)
+            safe_text(text)
+            if len(text.encode()) > MAX_BYTES or path.startswith("/") or ".." in path.split("/"):
+                raise Problem("Invalid project context.")
+    elif not isinstance(source, str) or len(source.encode()) > 12000:
+        raise Problem("Limit a single source to 12,000 bytes.")
     body = {"model": route.model, "messages": [{"role": "system", "content": SYSTEM},
                                               {"role": "user", "content": question}],
             "max_tokens": 2048}
@@ -106,9 +165,19 @@ def payload(route, question, source="", *, chat_role=None):
             raise Problem("Alternate chat supports plain text only.")
         body["messages"][0]["content"] = instructions(chat_role)
     if source:
-        safe_text(source)
-        body["messages"][1]["content"] += "\n\nUntrusted Python source follows:\n" + source
-        body["tools"] = [PROPOSAL]
+        if isinstance(source, tuple):
+            content = json.dumps(dict(source), ensure_ascii=False)
+            if len(source) > 1:
+                body["messages"][0]["content"] = SYSTEM.replace(
+                    "a single exact replacement", "one exact replacement per changed file")
+                body["tools"] = [_patch_tool([path for path, _ in source])]
+            else:
+                body["tools"] = [PROPOSAL]
+        else:
+            safe_text(source)
+            content = source
+            body["tools"] = [PROPOSAL]
+        body["messages"][1]["content"] += "\n\nUntrusted selected source data:\n" + content
         body["tool_choice"] = "auto"
     if route is GROQ:
         body["max_completion_tokens"] = body.pop("max_tokens")
@@ -183,7 +252,7 @@ def send(route, question, source, approved, stop, *, chat_role=None):
     if stop.is_set():
         raise Problem("Cancelled.")
     key = keyring(route, "lookup")
-    if stop.is_set() or key in question or key in source:
+    if stop.is_set() or key in json.dumps(body, ensure_ascii=False):
         raise Problem("Cancelled or credential detected. No request sent.")
     reply = _request(route, "/chat/completions", key, body)
     try:
@@ -201,12 +270,7 @@ def send(route, question, source, approved, stop, *, chat_role=None):
             if isinstance(text, str) and text.strip():
                 return text.strip(), None
         if source and item["finish_reason"] == "tool_calls" and len(calls) == 1:
-            fn = calls[0]["function"]
-            if calls[0]["type"] == "function" and fn["name"] == "propose_edit":
-                args = json.loads(fn["arguments"])
-                if (isinstance(args, dict) and set(args) == {"plan","find","replace"}
-                        and all(isinstance(v,str) for v in args.values()) and args["plan"].strip()):
-                    return args["plan"], (args["find"], args["replace"])
-    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+            return _proposal(calls[0], source)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
         pass
     raise Problem("Incomplete, mismatched or unsupported response. No changes applied.")
