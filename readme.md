@@ -38,15 +38,30 @@ python main.py
 
 With Gemini selected, Google processes submitted text and Live audio remotely and may use free-tier content for training. Check billing in AI Studio before connecting. Local commands work without a provider key.
 
-## Call recovery and local controls · alpha update
+## Live voice and local controls · alpha update
 
 ### Calls and model selection
 
-- **Your mic** is red. **Lyra speaking** is moonlight blue and **Hades speaking** is crimson. The labels indicate the speaker and the ring responds to local sound levels.
+- The orb stays moonlight blue for **Lyra** and crimson for **Hades**, even while listening. The red **MIC · LIVE** indicator and **End call** show when capture is on. The ring follows input while listening and playback while speaking.
+- You can interrupt softly or press **Esc**. If Gemini interrupts a reply during recent local silence, the player can finish the audio already received. It cannot recover speech the server never sent. Playback holds at most 30 seconds ahead, and a full playback queue skips the reply.
 - **F4** ends a call. An interrupted reply does not mean the connection died. The log separates interruptions from microphone or speaker errors, server closures, lost connections, safety stops and manual hang-ups.
-- After a transient disconnect, **Reconnect · mic on** offers one fresh Gemini session within the original 15-minute limit. It starts only when clicked. It does not replay audio, history or profile fields. A new F4 call is separate. Closing, switching roles or running out of quota never reconnects automatically.
+- After a transient disconnect, **Reconnect · mic on** offers one fresh Gemini session within the original 15-minute limit. It starts only when clicked. It starts with voice actions off and no replay of audio, history or profile fields. A new F4 call is separate. Closing, switching roles or running out of quota never reconnects automatically.
 - **Setup → Chat** selects Gemini 3.1 Flash-Lite or OpenRouter GLM 5.3 Free for both assistants. The choice survives restart. F4 stays on Gemini Live.
 - After a Live failure, **GLM Free · text** selects the same text-only alternative. Set its key in **Hades → Code → Key settings**. Nothing from the call is forwarded. Each message requires **Send once** after review. The only inputs are the current typed text and persona instructions. The GLM endpoint and zero-price checks are the same as in Hades Code below. The provider may retain approved text. No paid retry or local model starts.
+
+### Voice actions for one call
+
+1. Leave the composer empty and choose **Review Context / Live** in Lyra or **Context / Live** in Hades. Check **Voice actions this call**. Review the request and select **Start Live**. The F4 shortcut leaves this option off.
+2. Say one command, then pause. Watch the Command panel for the exact local proposal.
+3. Choose **Allow once** or **Deny** within 12 seconds. Esc, ending the call, switching roles or speaking again can dismiss the proposal. Check the dashboard log for the result.
+
+| Example | What approval does |
+|---|---|
+| `Desktop, open Kitty` | Starts one registered app with no arguments from your home directory. Zen Browser, Dolphin and Antigravity are also supported. |
+| `Desktop, show system status` | Displays local CPU, temperature, RAM and GPU readings. |
+| `Desktop, set voice volume to 40 percent` | Sets playback for this call only, from 0 to 75%. It leaves the system mixer, microphone and saved level unchanged. Moving the slider manually updates the saved level. |
+
+This option asks [Gemini Live](https://aistudio.google.com/api-reference/live) to transcribe the incoming speech it already receives. The app checks the input transcript at the turn boundary against a short command list and recent microphone activity. Late, ambiguous or incomplete speech may produce no proposal. Try one short command again. The app does not save the input transcript or send the approval or local result to Gemini. Model replies and remote tool calls cannot authorize actions.
 
 ### What the assistants remember
 
@@ -63,7 +78,7 @@ With the input empty, open **Review Context**. Check only the confirmed name or 
 | `/files` | Browse your home folder and preview a small UTF-8 document as plain text. Up returns to the parent folder. |
 | `/gpu` or hover over the GPU dial | Inspect driver-reported load and VRAM when available. Missing counters show as unavailable. |
 
-The local browser checks up to 512 entries per directory, to a depth of 24 folders. It accepts supported text and source files up to 96 KiB. It excludes links, hidden paths, executables, other owners, other devices and known sensitive paths. The viewer cannot run code or send files. Only direct composer actions and local controls launch apps. Voice, model replies and document contents have no execution authority. There is no general shell, delete or privileged action.
+The local browser checks up to 512 entries per directory, to a depth of 24 folders. It accepts supported text and source files up to 96 KiB. It excludes links, hidden paths, executables, other owners, other devices and known sensitive paths. The viewer cannot run code or send files. Direct typed requests and local controls retain immediate launches. Spoken requests require a separate click on the specific proposal. Document contents cannot launch apps. There is no general shell, delete or privileged action.
 
 The AMD reading uses [Linux amdgpu counters](https://docs.kernel.org/gpu/amdgpu/thermal.html). The integrated 660M label requires both the Rembrandt device ID and [Ryzen 5 6600H](https://www.amd.com/en/support/downloads/drivers.html/processors/ryzen/ryzen-6000-series/amd-ryzen-5-6600h.html). Driver VRAM is distinct from all shared system memory.
 
@@ -83,5 +98,6 @@ After applying, the app reads the file back and checks Python syntax. **Undo edi
 
 ## Milestones
 
+- Live action review adds per-call voice proposals, role-colored orbs, a separate mic indicator and improved handling of buffered replies. Synthetic audio and simulated connection tests cover both dashboards. Real-room echo, speech recognition and provider timing need live testing.
 - [Interruptible voice alpha](https://github.com/nocturnnnnn/Lyra-Hades/milestone/1) shipped with the reactive dashboard and per-voice volume. Real-room echo handling still needs field checks.
 - Hades Code adds reviewed provider routing and single-file changes. Its checks use simulated provider replies, isolated Qt sessions and public model metadata. Authenticated inference and edits to real projects remain unverified.

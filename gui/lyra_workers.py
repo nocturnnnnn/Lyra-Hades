@@ -7,6 +7,11 @@ from PyQt6 import sip
 from PyQt6.QtCore import QCoreApplication, QObject, QProcess, QTimer
 
 
+# 24 kHz mono s16. Limit single events independently of a burst of valid PCM.
+MAX_PACKET = 48000 * 10
+MAX_BURST = 48000 * 30
+
+
 class Mailbox:
     """A unique, non-reusable session token. Never stores a QObject or Qt slot."""
     def __init__(self, stop):
@@ -20,9 +25,16 @@ class Mailbox:
         with self._lock:
             if self.stop.is_set() or self._overflow:
                 return
-            if isinstance(event[-1], bytes):
-                self._bytes += len(event[-1])
-            if len(self._items) >= 96 or self._bytes > 480000:
+            size = len(event[-1]) if isinstance(event[-1], bytes) else 0
+            self._bytes += size
+            # Merge consecutive small PCM packets only. Never cross a turn,
+            # interruption, caption or other control message.
+            if (size and self._bytes <= MAX_BURST and len(event)==2 and event[0]=="audio"
+                    and self._items and self._items[-1][0]=="audio"
+                    and len(self._items[-1][-1])+size <= 24000):
+                self._items[-1] = ("audio", self._items[-1][-1]+event[-1])
+                return
+            if len(self._items) >= 96 or size > MAX_PACKET or self._bytes > MAX_BURST:
                 self._overflow = True
                 self._items.clear()
                 self._items.append(("end", "Audio delivery backlog. Session stopped."))

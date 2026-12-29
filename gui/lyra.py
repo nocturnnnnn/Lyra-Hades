@@ -220,7 +220,7 @@ class Hud(MainWindow):
         self._input.textChanged.connect(self._context_label)
         self._context_btn.setAccessibleName("Review context")
         self._context_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self._context_btn.setToolTip("Choose facts and recent replies for this draft, or leave it empty for Live.")
+        self._context_btn.setToolTip("Review context. With an empty draft, optionally enable voice actions for one Live call.")
         self._context_btn.clicked.connect(self._review_context)
         self._code_btn=IconButton("chip",36,"CODE")
         self._code_btn.setAccessibleName("Hades Code and reasoning")
@@ -255,7 +255,7 @@ class Hud(MainWindow):
         options=QHBoxLayout(self._recovery)
         options.setContentsMargins(0,0,0,0)
         self._reconnect=QPushButton("Reconnect · mic on")
-        self._reconnect.setToolTip("One fresh connection with the remaining time. No replay or saved context.")
+        self._reconnect.setToolTip("Fresh session with remaining time. No replay, saved context or voice actions.")
         self._text_mode=QPushButton("GLM Free · text")
         self._text_mode.setToolTip("Select OpenRouter for both assistants. Requires a separate key and review per message. No call data sent.")
         for button,slot in ((self._reconnect,self.reconnect),(self._text_mode,self.use_text)):
@@ -288,6 +288,10 @@ class Hud(MainWindow):
         return self._voice_control.value
 
     def expire(self):
+        if self.retry and monotonic()+3>=self.retry[0]:
+            self.retry=None
+            self._reconnect.hide()
+            self._file_hint.setText("Reconnect window expired · mic off. F4 starts a fresh call.")
         if not self.pending and self.chat and monotonic()>=self.chat.expires:
             self.chat=None
         try:
@@ -523,7 +527,7 @@ class Hud(MainWindow):
         else:
             self._start_live()
 
-    def _start_live(self,extra=None,voice_notes=False,*,retry_until=None):
+    def _start_live(self,extra=None,voice_notes=False,*,retry_until=None,voice_actions=False):
         self._preview.stop()
         self._persona_fade.finish()
         if extra is None:
@@ -533,7 +537,8 @@ class Hud(MainWindow):
         self._engine.setEnabled(False)
         self._engine_status("GEMINI LIVE")
         grant=api.Grant(self.digest,api.LIVE,live_persona(self._assistant_name),
-                        retry_until if retry_until is not None else monotonic()+900,True,extra,voice_notes)
+                        retry_until if retry_until is not None else monotonic()+900,True,extra,voice_notes,
+                        bool(voice_actions and retry_until is None))
         self.call=Call(self,grant)
         self.call.reconnected=retry_until is not None
         self.expire()
@@ -622,6 +627,10 @@ class Hud(MainWindow):
         if self.desktop_job or self.call or self.pending or not self.isVisible() or self.isMinimized():
             self._log.append_log("SYS: No app started. Wait for the current task.")
             return
+        self._launch_app(target)
+
+    def _launch_app(self,target):
+        from gui import lyra_desktop as panel
         try:
             pid=panel.launch(target)
         except (api.Problem,OSError) as error:
@@ -720,7 +729,7 @@ class Hud(MainWindow):
             if text:
                 self._submit(text,dialog.context)
             else:
-                self._start_live(dialog.context,dialog.notes.isChecked())
+                self._start_live(dialog.context,dialog.notes.isChecked(),voice_actions=dialog.actions.isChecked())
         finally:
             dialog.deleteLater()
             if not self.call and not self.pending:

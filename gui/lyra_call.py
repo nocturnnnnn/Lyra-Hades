@@ -10,10 +10,11 @@ from threading import Event
 from time import monotonic
 
 from PyQt6.QtCore import QObject,QProcess,QTimer
-from gui.lyra_workers import bridge
+from gui.lyra_workers import bridge, MAX_PACKET, MAX_BURST
 from PyQt6.QtWidgets import QDialog,QComboBox,QFormLayout,QDialogButtonBox,QLabel
 from core import lyra_transport as api
-from core.lyra_audio import Duplex, speaker_pcm
+from core.lyra_audio import Duplex, speaker_pcm, rms
+from core.lyra_voice_actions import MAX_AGE
 from memory import config_manager as config
 
 
@@ -140,6 +141,13 @@ class Call(QObject):
         self.notice=False
         self.remote_interrupts=0
         self.unmatched=0
+        self.preserved=0
+        self.playing_since=None
+        self.draining=False
+        self.last_barge=-100.
+        self.transport_closed=Event()
+        self.review=None
+        self.speech_at=None
         self.meter=QTimer(self)
         self.meter.timeout.connect(self.tick)
         self.mic=deque(maxlen=20)
@@ -193,7 +201,7 @@ class Call(QObject):
             return
         self.guard.start(180)
         self.window._log.append_log("SYS: Connecting · microphone off · F4 cancels")
-        grant,targets,mic=self.grant,self.targets,self.mic
+        grant,targets,mic,closed=self.grant,self.targets,self.mic,self.transport_closed
         def run(box):
             reason=api.live_failure(1000)
             try:
@@ -207,6 +215,9 @@ class Call(QObject):
             except Exception:
                 reason="Unexpected Live error. Check Gemini setup."
             finally:
+                closed.set()
+                if monotonic()>=grant.expires:
+                    reason="Session expired at the 15-minute limit. Press F4 for a new call."
                 box.post("end",reason)
         self.job=bridge().submit("Live",run,self.handle,self.done)
 
@@ -278,8 +289,40 @@ class Call(QObject):
     def on_listening(self):
         self.window._set_muted(False)
         extra=" · reply excerpts on" if self.grant.voice_notes else ""
+        if self.grant.voice_actions:
+            extra+=" · voice actions by approval"
         self.window._file_hint.setText(api.LIVE+" · mic on"+extra+" · F4 ends call")
         self.window._mute_btn.set_look("mic","END CALL","RED")
+
+    def can_review(self):
+        return (self.current() and self.grant is not None and self.grant.voice_actions is True
+                and self.grant.confirmed_free is True and self.grant.model==api.LIVE
+                and self.grant.digest and self.grant.digest==self.window.digest
+                and not self.reconnected and not self.transport_closed.is_set()
+                and self.grant.role.name==self.window._assistant_name and not self.notice
+                and self.phase=="active" and self.capturing and self.rec is not None
+                and not self.window._muted and self.window.isVisible() and not self.window.isMinimized()
+                and monotonic()<self.expires)
+
+    def cancel_review(self):
+        self.speech_at=None
+        if self.review is not None:
+            self.review.dismiss("cancelled")
+
+    def finish_request(self,request):
+        # Consume the speech evidence even on ordinary or rejected turns.
+        at,self.speech_at=self.speech_at,None
+        if (request is None or at is None or self.skip or self.review is not None
+                or not self.can_review() or not 0<=monotonic()-at<=MAX_AGE):
+            return
+        from gui.lyra_action_review import ActionReview,describe
+        try:
+            description=describe(request)
+        except (api.Problem,OSError):
+            self.window._log.append_log("SYS: Voice action unsupported or app unavailable.")
+            return
+        self.review=ActionReview(self,request,description)
+        self.review.show()
 
     def samples(self,data):
         now=monotonic()
@@ -299,9 +342,14 @@ class Call(QObject):
             part=data[i:i+step]
             at=now-(len(data)-i-len(part))/32000
             self.mic.append(self.duplex.filter_input(part,at))
-            # Gemini handles interruptions during generation. Its turn may
-            # already be over while a reply is still playing on the laptop.
-            if self.speaking and not self.reply_open and self.duplex.near_speech>=.08:
+            if (self.grant.voice_actions and self.duplex.last_speech==at
+                    and self.duplex.voiced_span>=.08):
+                if self.review is not None:
+                    self.cancel_review()
+                self.speech_at=at
+            # Do not wait for a round trip, even during an open server turn.
+            if self.speaking and (self.duplex.near_speech>=.08 or self.duplex.voiced_span>=.10):
+                self.last_barge=at
                 self.interrupt()
 
     def _play(self):
@@ -331,7 +379,10 @@ class Call(QObject):
                 return
             if not self.speaking:
                 self.speaking=True
-                self.duplex.near_speech=0.
+                self.playing_since=now
+                self.duplex.near_speech=self.duplex.voiced_span=0.
+            # Queued digital silence (or zero gain) is not audible speech.
+            if not self.window.hud.speaking and rms(data) > .002:
                 self.window._apply_state("SPEAKING")
         if not self.output:
             self.feed.stop()
@@ -353,12 +404,15 @@ class Call(QObject):
             if self.reply_open and now < self.duplex.end+.38:
                 return
             self.speaking=False
+            self.playing_since=None
+            self.draining=False
             if self.capturing:
                 self.window._apply_state("LISTENING")
 
     def interrupt(self):
         if not self.current():
             return
+        self.cancel_review()
         if self.phase=="connecting":
             self.end("Connection cancelled.")
             return
@@ -366,6 +420,8 @@ class Call(QObject):
         # audio must not discard the first response to the next question.
         self.skip=self.reply_open
         self.caption=""
+        self.draining=False
+        self.playing_since=None
         self.kill("player")
         self.speaking=False
         self.duplex.reset()
@@ -383,6 +439,10 @@ class Call(QObject):
             self.reply_open=True
             self.caption=(self.caption+data)[:1200]
         elif kind=="audio" and not self.skip:
+            if self.draining:
+                # A subsequent response must never play behind an old tail.
+                self.interrupt()
+                self.skip=False
             self.reply_open=True
             if not self.player:
                 self.device(False)
@@ -390,25 +450,43 @@ class Call(QObject):
                 return
             ahead=max(0.,self.duplex.end-monotonic()-self.duplex.LATENCY)
             pending=max(self.player.bytesToWrite(),int(ahead*48000))
-            if pending+len(self.output)+len(data)>480000:
-                self.end("Playback backlog. Call stopped.")
+            if not data or len(data)>MAX_PACKET or len(data)%2:
+                self.end("Invalid audio packet or playback backlog. Call stopped.")
+                return
+            if pending+len(self.output)+len(data)>MAX_BURST:
+                self.interrupt()
+                self.window._log.append_log("SYS: Playback queue full. Reply skipped. Live is still connected.")
                 return
             self.output.extend(data)
             self._play()
         elif kind=="notice":
+            self.cancel_review()
             self.notice=True
             self.window._file_hint.setText("Gemini is closing this connection soon · F4 ends call")
             self.window._log.append_log("SYS: Gemini sent a connection expiry notice.")
         elif kind=="interrupt":
+            self.cancel_review()
             self.remote_interrupts+=1
-            if monotonic()-self.duplex.last_voice > .7:
+            now=monotonic()
+            since=self.playing_since
+            heard=max(self.duplex.last_speech,self.last_barge)
+            recent=now-heard<=.55 and (since is None or heard>=since)
+            if not recent:
                 self.unmatched+=1
-            # Server turn events are never a local Esc while establishing audio.
-            if self.phase!="connecting":
+            # The server has stopped generating either way. Preserve only
+            # already delivered audio when current mic samples show silence.
+            if (not recent and self.capturing and self.speaking and since is not None
+                    and self.duplex.last_input>=since+self.duplex.LATENCY
+                    and now-self.duplex.last_input<=.15 and not self.skip):
+                self.draining=True
+                self.preserved+=1
+            elif self.phase!="connecting":
                 self.interrupt()
+            self.caption=""
             self.reply_open=False
             self.skip=False
         elif kind=="turn":
+            self.finish_request(data)
             self.reply_open=False
             if self.grant.voice_notes and self.caption.strip() and not self.skip:
                 self.window.recent.add(self.grant.role,self.caption.strip())
@@ -440,6 +518,7 @@ class Call(QObject):
             return
         active=self.window.call is self
         self.phase="ended"
+        self.cancel_review()
         if self.job:
             self.job.cancel()
         self.done.set()
@@ -459,6 +538,7 @@ class Call(QObject):
         if not active:
             return
         self.window.call=None
+        self.window._voice_control.end_call()
         self.window._set_muted(True)
         self._levels(0.,0.)
         elapsed=max(0,int(monotonic()-self.started))
@@ -466,7 +546,7 @@ class Call(QObject):
         if self.remote_interrupts or self.duplex.echo_blocks or self.duplex.noise_blocks:
             self.window._log.append_log(
                 f"SYS: Reply interruptions {self.remote_interrupts} (not disconnects), "
-                f"without recent strong input {self.unmatched}, "
+                f"without recent speech {self.unmatched}, buffered tails kept {self.preserved}, "
                 f"likely echo blocks filtered {self.duplex.echo_blocks}, noise blocks {self.duplex.noise_blocks}.")
         self.window.ready_hint()
         if self.grant and failure:

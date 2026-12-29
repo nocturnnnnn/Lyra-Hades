@@ -48,6 +48,7 @@ class VoiceVolume(QWidget):
         self._save.setSingleShot(True)
         self._save.timeout.connect(self.flush)
         self._dirty = False
+        self._temporary = False
         self.select(name)
         self.slider.valueChanged.connect(self._changed)
 
@@ -64,7 +65,23 @@ class VoiceVolume(QWidget):
         self.slider.setAccessibleName(f"{role.name.title()} Live voice volume, percent")
         self.slider.setToolTip(f"{role.name.title()} · {role.voice} playback only. At 0% the microphone stays unchanged.")
 
+    def for_call(self, value):
+        """Only change the live mixer, never the persistent profile."""
+        with QSignalBlocker(self.slider):
+            self.slider.setValue(value)
+        self._temporary = True
+        self.value = value
+        self.percent.setText(f"{value}%")
+        self.slider.setToolTip("Temporary Live volume. Moving this slider saves a new preference.")
+
+    def end_call(self):
+        if self._temporary:
+            self._temporary = False
+            self.select(self._name)
+
     def _changed(self, value):
+        self._temporary = False
+        self.slider.setToolTip("Live voice volume. This slider saves a preference.")
         self.value = self._levels[self._name] = value
         self.percent.setText(f"{value}%")
         self._dirty = True

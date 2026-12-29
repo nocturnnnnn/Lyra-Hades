@@ -399,7 +399,7 @@ class HudCanvas(QWidget):
         elif thinking:
             speed = 2.20
         elif self.speaking:
-            speed = 1.75
+            speed += 0.65 * min(1., amp * 3.)
         self._core_rate += (speed - self._core_rate) * (1.0 - math.exp(-dt / 0.25))
         self._core_phase += motion_dt * self._core_rate
         self._mphase += motion_dt
@@ -418,18 +418,19 @@ class HudCanvas(QWidget):
         except Exception:
             pass
 
+        audible = self.speaking and not self.muted and amp > .02
         if self._avatar is not None and self.hud_style == "face":
-            self._avatar.step(dt, amp, speaking=self.speaking,
+            self._avatar.step(dt, amp, speaking=audible,
                               muted=self.muted, state=self.state,
                               v_open=v_open, v_wide=v_wide or 0.0,
                               v_level=v_level, v_seq=v_seq,
                               v_hop=(sched[2] if sched is not None else 0.02))
         else:
             if self._reactor is not None and self.hud_style == "core":
-                self._reactor.step(motion_dt, self.speaking, thinking, self.muted)
+                self._reactor.step(motion_dt, audible, thinking, self.muted)
             # Fallback core: slow "breathing" base target, lifted by the level.
-            if now - self._last_t > (0.12 if self.speaking else 0.5):
-                if self.speaking:
+            if now - self._last_t > (0.12 if audible else 0.5):
+                if audible:
                     self._base_scale = 1.03
                     self._base_halo  = 122.0
                 elif self.muted:
@@ -442,14 +443,14 @@ class HudCanvas(QWidget):
 
             if self.muted:
                 self._tgt_scale, self._tgt_halo = self._base_scale, self._base_halo
-            elif self.speaking:
+            elif audible:
                 self._tgt_scale = self._base_scale + amp * 0.13
                 self._tgt_halo  = self._base_halo  + amp * 95.0
             else:
                 self._tgt_scale = self._base_scale + amp * 0.06
                 self._tgt_halo  = self._base_halo  + amp * 75.0
 
-            sp = 0.38 if self.speaking else (0.30 if amp > 0.02 else 0.15)
+            sp = 0.38 if audible else (0.30 if amp > 0.02 else 0.15)
             self._scale += (self._tgt_scale - self._scale) * sp
             self._halo  += (self._tgt_halo  - self._halo)  * sp
 
@@ -461,6 +462,7 @@ class HudCanvas(QWidget):
         if not self._on_screen():
             return
         interval = self._tmr.interval()
+        # Keep frame pacing stable through pauses. Only the meter drives the ring.
         active = self.speaking or amp > 0.02 or thinking
         if interval < 30 and self.muted and self.hud_style in ("deck", "core"):
             gap = 0 if motion == 1.0 else (30 if motion else 99)
@@ -495,16 +497,10 @@ class HudCanvas(QWidget):
         return qcol(persona(self._assistant_name).accent)
 
     def _core_colours(self):
-        if self.muted:
-            return qcol(C.PRI), qcol(C.PRI_DIM)
-        if self.speaking:
-            voice = self._speaker_colour()
-            return voice, voice.lighter(112)
-        if self.state in ("THINKING", "PROCESSING"):
-            return qcol(C.PRI), qcol(C.ACC2)
-        if self.state in ("LISTENING", "WAKE"):
-            return qcol(C.RED), qcol(C.RED).lighter(112)
-        return qcol(C.PRI), qcol(C.PRI_DIM)
+        # The core identifies the assistant. Capture has its own red label,
+        # status light and mic control, independent of the speaker envelope.
+        voice = self._speaker_colour()
+        return voice, voice.darker(156) if self.muted else voice.lighter(109)
 
     def _paint_core(self, p: QPainter, cx: float, cy: float, r: float,
                     W: float = 0.0, H: float = 0.0):
@@ -517,7 +513,7 @@ class HudCanvas(QWidget):
             return self._paint_core_classic(p, cx, cy, r, W, H)
         main, acc = self._core_colours()
         amp = self._amp_disp
-        live = (self.speaking or amp > 0.04) and not self.muted
+        live = amp > 0.001 and not self.muted
         self._reactor.paint(p, cx, cy, r, main, acc, qcol(C.WHITE), amp, live,
                             self._assistant_name or "")
 
@@ -617,7 +613,7 @@ class HudCanvas(QWidget):
         if progress < 1 or pixels > 1536:
             draw(p, centre)
             return
-        key = (radius, dpr, C.PRI, self.muted, self.state, self._assistant_name, key)
+        key = (radius, dpr, C.PRI, self.muted, self._assistant_name, key)
         cached = self._deck_layers.get(name)
         if not cached or cached[0] != key:
             tile = QPixmap(pixels, pixels)
@@ -682,7 +678,7 @@ class HudCanvas(QWidget):
         # Reuse them independently as the cursor moves.
         def light(p, c):
             glow = QRadialGradient(c[0], c[1], r * 1.1)
-            glow.setColorAt(0.0, with_alpha(acc if self.speaking else main, min(0.4, 0.16 * gk) * b))
+            glow.setColorAt(0.0, with_alpha(main, min(0.4, 0.16 * gk) * b))
             glow.setColorAt(0.6, with_alpha(main, 0.04 * gk * b))
             glow.setColorAt(1.0, with_alpha(main, 0.0))
             p.setPen(Qt.PenStyle.NoPen)
@@ -690,7 +686,7 @@ class HudCanvas(QWidget):
             p.drawEllipse(QPointF(c[0], c[1]), r * 1.1, r * 1.1)
 
         b = self._boot(0.0, 0.3)
-        self._deck_layer(p, "glow", at(1.0), r * 1.1, b, (gk, self.speaking, acc.rgba()), light)
+        self._deck_layer(p, "glow", at(1.0), r * 1.1, b, (gk, main.rgba()), light)
 
         def scale(p, c):
             p.setPen(QPen(with_alpha(main, 0.35), 1))
@@ -881,7 +877,7 @@ class HudCanvas(QWidget):
         bg = qcol(C.BG)
         amp = self._amp_disp
         t = self._core_phase
-        live = (self.speaking or amp > 0.04) and not self.muted
+        live = amp > 0.001 and not self.muted
 
         def blend(col: QColor, a: float) -> QColor:
             """Pre-mix onto the background instead of asking Qt to composite.
@@ -902,7 +898,7 @@ class HudCanvas(QWidget):
         # washes the whole disc a flat dim blue and reads as fog. Ending it at
         # two thirds leaves it a body of light with somewhere to fall off to,
         # which is what makes it look lit rather than tinted.
-        lift = 1.0 + 0.55 * amp + (0.18 if self.speaking else 0.0)
+        lift = 1.0 + 0.65 * amp
         p.setPen(Qt.PenStyle.NoPen)
         for gr, a0, a1 in ((r * 0.70, 0.30, 0.0), (r * 0.34, 0.34, 0.0)):
             g = QRadialGradient(cx, cy, gr)
@@ -1097,7 +1093,7 @@ class HudCanvas(QWidget):
         elif self.speaking:
             txt, col = f"{self._assistant_name} · SPEAKING", self._speaker_colour()
         elif self.state in ("THINKING", "PROCESSING"):
-            txt, col = self.state, qcol(C.ACC2)
+            txt, col = self.state, self._speaker_colour()
         elif self.state in ("LISTENING", "WAKE"):
             txt, col = ("YOUR MIC · LISTENING" if self.state == "LISTENING" else "WAKE"), qcol(C.RED)
         else:
@@ -1137,7 +1133,7 @@ class HudCanvas(QWidget):
                     wave = (math.sin(u * 23 + t * 7.0) * 0.55 + math.sin(u * 41 - t * 11.0) * 0.30
                             + math.sin(u * 9 + t * 3.0) * 0.15)
                     path.lineTo(cx - span / 2 + u * span, wy - env * amp * 26.0 * wave)
-            base = col
+            base = col if self.muted else self._speaker_colour()
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(with_alpha(base, 0.12), 5))
             p.drawPath(path)
@@ -1158,6 +1154,7 @@ class HudCanvas(QWidget):
                 p.drawLine(QLineF(x0, sy + 11, x0 + sgn * rule, sy + 11))
 
             # waveform — the real audio level, mirrored below its baseline
+            col = self._speaker_colour()
             wy = sy + 50
             N = 48
             span = min(W * 0.60, 420.0)

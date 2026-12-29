@@ -53,6 +53,8 @@ class Duplex:
         self.input_level = 0.
         self.last_input = -100.
         self.last_voice = -100.
+        self.last_speech = -100.
+        self.voiced_span = 0.
 
     def _prune(self, now):
         while self.frames and self.frames[0][1] < now - .50:
@@ -155,8 +157,8 @@ class Duplex:
 
     def filter_input(self, block, now):
         level = rms(block)
-        if now-self.last_input > .22:
-            self.near_speech = 0.
+        if now-self.last_input > .10:
+            self.near_speech = self.voiced_span = 0.
         self.last_input = now
         # Keep time continuous for remote VAD. No hard gate during normal
         # listening, so the start of a quiet reply isn't thrown away.
@@ -178,8 +180,18 @@ class Duplex:
                     self.noise_blocks += 1
                     level = 0.
                     block = bytes(len(block))
+        # Sustained quiet voiced input should still interrupt. Compare the
+        # echo-filtered signal to the room floor, never to speaker loudness.
         self.input_level = level
-        if level > max(.009, min(.014, self.background * 2.2)):
+        strong = level > max(.009, min(.014, self.background * 2.2))
+        soft = level > max(.0035, min(.009, self.background * 1.8))
+        if strong or (soft and not self._noise(block, level)):
+            self.voiced_span += len(block)/32000
+            if self.voiced_span >= .04:
+                self.last_speech = now
+        else:
+            self.voiced_span = 0.
+        if strong:
             self.near_speech += len(block)/32000
             self.last_voice = now
         else:

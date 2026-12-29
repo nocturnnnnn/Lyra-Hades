@@ -43,6 +43,15 @@ class Review(QDialog):
         self.notes.setVisible(not text)
         self.notes.setToolTip("Optional output transcription. No microphone transcript or audio saved. Excerpts can be inaccurate.")
         layout.addWidget(self.notes)
+        self.actions=QCheckBox("Voice actions this call · Gemini transcribes input. Each action needs a click.")
+        self.actions.setVisible(not text)
+        self.actions.setToolTip("Only during this call. No local transcript saved. Reconnect leaves this off.")
+        self.actions.toggled.connect(self.refresh)
+        layout.addWidget(self.actions)
+        self.examples=QLabel("Say “Desktop, open Kitty”, “Desktop, show system status” or "
+                             "“Desktop, set voice volume to 40 percent” (0–75%, this call only).")
+        self.examples.setWordWrap(True)
+        layout.addWidget(self.examples)
         if not text:
             options=QHBoxLayout()
             self.save_fields=QPushButton("Save Live fields")
@@ -135,8 +144,9 @@ class Review(QDialog):
             self.save_fields.setEnabled(0<len(self.selected)<=12 and length<=context.LIMIT and
                 all(f.kind in ("identity","preferences") and f.revision for f in self.selected))
             self.save_fields.setToolTip("Select only owner name and preferences to save. Uncheck one-use items first.")
+        self.examples.setVisible(not self.text and self.actions.isChecked())
         payload=(api.chat_body(self.role,self.text,self.context) if self.text else
-                 api.setup(self.role,self.context,self.notes.isChecked()))
+                 api.setup(self.role,self.context,self.notes.isChecked(),self.actions.isChecked()))
         if self.raw.isChecked():
             content=json.dumps(payload,indent=2,ensure_ascii=False)
         else:
@@ -144,6 +154,8 @@ class Review(QDialog):
             instructions=body["systemInstruction"]["parts"]
             message=body["contents"][0]["parts"] if self.text else []
             header="Message" if self.text else f"Live audio · {self.role.voice}"
+            if not self.text and self.actions.isChecked():
+                header+=" · input transcription on · approval required"
             parts=[header,self.text] if self.text else [header]
             if self.context:
                 parts.append((message or instructions)[0 if self.text else 1]["text"])
