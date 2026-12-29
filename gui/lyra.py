@@ -15,7 +15,7 @@ from gui.lyra_preview import VoicePreview
 from core import lyra_context as context
 from gui.lyra_call import Call,choose_devices
 from gui.lyra_wake import Wake
-from core import lyra_startup, hades_routes, lyra_desktop as desktop
+from core import lyra_startup, hades_routes, hades_workspace as workspace, lyra_desktop as desktop
 from memory import config_manager
 from core.personas import persona, HADES
 from memory.config_manager import live_persona
@@ -217,6 +217,7 @@ class Hud(MainWindow):
         self._input.setPlaceholderText("Ask a question…")
         self._drop_zone.hide()
         self._context_btn=IconButton("chip",36,"REVIEW CONTEXT   /   LIVE")
+        self._draft_link=None
         self._input.textChanged.connect(self._context_label)
         self._context_btn.setAccessibleName("Review context")
         self._context_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -225,7 +226,7 @@ class Hud(MainWindow):
         self._code_btn=IconButton("chip",36,"CODE")
         self._code_btn.setAccessibleName("Hades Code and reasoning")
         self._code_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self._code_btn.setToolTip("Separate Groq and OpenRouter workspace · /code")
+        self._code_btn.setToolTip("Link a project folder, find source and review changes · /code")
         self._code_btn.setFixedWidth(87)
         self._code_btn.clicked.connect(self._open_code)
         row=QHBoxLayout()
@@ -237,7 +238,17 @@ class Hud(MainWindow):
         self._code_setup.setFixedHeight(30)
         self._code_setup.clicked.connect(self._open_code)
         self._quick_drawer.body.insertWidget(1,self._code_setup)
-        self.desktop_job=None
+        self._window_checks={}
+        self._project_job=None
+        self._project_focus=None
+        self._voice_actions=QCheckBox("Voice actions · next call")
+        self._voice_actions.setToolTip("Gemini transcribes this call. Try “open a browser for me”. "
+                                       "Each action needs Allow once. Hades can copy an approved task to a draft.")
+        self._voice_actions.setStyleSheet("QCheckBox {color:"+C.TEXT+";padding:2px;}"
+            "QCheckBox::indicator:unchecked {border:1px solid "+C.TEXT_DIM+";background:"+C.BG+";}"
+            "QCheckBox::indicator:checked {border:1px solid "+C.TEXT+";background:"+C.TEXT+";}")
+        self._voice_actions.toggled.connect(self._action_hint)
+        self._cmd_panel.body.insertWidget(1,self._voice_actions)
         self._engine=QComboBox()
         self._engine.setAccessibleName("Text model for both assistants")
         self._engine.setToolTip("Text only. F4 always uses Gemini Live. GLM needs a separate review per message.")
@@ -465,7 +476,14 @@ class Hud(MainWindow):
         self._file_hint.setText("GLM Free · text only · mic off. Key in Hades Code. No call data sent.")
         self._input.setFocus()
 
+    def _action_hint(self, checked):
+        if not self.call and checked:
+            self._file_hint.setText("F4 · Gemini transcribes this call for local actions. Each needs Allow once.")
+        elif not self.call and not self.pending:
+            self.ready_hint()
+
     def ready_hint(self):
+        self._voice_actions.setVisible(not self.call)
         self.retry=None
         self._recovery.hide()
         configured=bool(self.digest)
@@ -493,6 +511,9 @@ class Hud(MainWindow):
         self._log.append_log("SYS: Gemini disconnected. GLM still requires review before sending.")
 
     def disconnect_ai(self):
+        self._project_focus=None
+        self._cancel_project()
+        self._voice_actions.setChecked(False)
         self._preview.stop()
         if self.call:
             self.call.end()
@@ -525,7 +546,7 @@ class Hud(MainWindow):
         elif not self.digest:
             self._open_providers()
         else:
-            self._start_live()
+            self._start_live(voice_actions=self._voice_actions.isChecked())
 
     def _start_live(self,extra=None,voice_notes=False,*,retry_until=None,voice_actions=False):
         self._preview.stop()
@@ -540,6 +561,8 @@ class Hud(MainWindow):
                         retry_until if retry_until is not None else monotonic()+900,True,extra,voice_notes,
                         bool(voice_actions and retry_until is None))
         self.call=Call(self,grant)
+        self._voice_actions.setChecked(False)
+        self._voice_actions.hide()
         self.call.reconnected=retry_until is not None
         self.expire()
         action="Reconnecting · new session" if retry_until else "Connecting to Gemini Live"
@@ -552,6 +575,8 @@ class Hud(MainWindow):
             self._preview.stop()
         elif self.call:
             self.call.interrupt()
+        elif self._project_job:
+            self._cancel_project()
         elif self.pending:
             self.disconnect_ai()
             self.ready_hint()
@@ -605,7 +630,7 @@ class Hud(MainWindow):
 
     def _local_action(self,target):
         from gui import lyra_desktop as panel
-        if self.call or self.pending:
+        if self.pending or (self.call and not isinstance(target, desktop.App)):
             self._log.append_log("SYS: Finish the active request before using local actions.")
             return
         if target=="/gpu":
@@ -624,25 +649,37 @@ class Hud(MainWindow):
                 target=dialog.app_choice
             finally:
                 dialog.deleteLater()
-        if self.desktop_job or self.call or self.pending or not self.isVisible() or self.isMinimized():
+        if self.pending or not self.isVisible() or self.isMinimized():
             self._log.append_log("SYS: No app started. Wait for the current task.")
             return
         self._launch_app(target)
 
+    @property
+    def desktop_job(self):
+        return next(iter(self._window_checks.values()),None)
+
     def _launch_app(self,target):
         from gui import lyra_desktop as panel
+        if target in self._window_checks:
+            self._log.append_log(f"SYS: Already checking the {target.name} window.")
+            return
         try:
             pid=panel.launch(target)
         except (api.Problem,OSError) as error:
             self._log.append_log("SYS: "+(str(error) if isinstance(error,api.Problem) else "App unavailable."))
             return
         self._log.append_log(f"SYS: {target.name} · process started. Checking window…")
-        self.desktop_job=bridge().submit("Window",lambda box:panel.verify_window(box,target,pid),
-                                         self._window_result)
+        if not self.call:
+            self._file_hint.setText(f"Checking {target.name} window…")
+        def check(box):
+            panel.verify_window(panel.WindowCheck(box,target),target,pid)
+        self._window_checks[target]=bridge().submit("Window",check,self._window_result)
 
-    def _window_result(self,message):
-        self.desktop_job=None
+    def _window_result(self,target,message):
+        self._window_checks.pop(target,None)
         self._log.append_log("SYS: "+message)
+        if not self.call and not self.pending:
+            self._file_hint.setText(message)
 
     def showEvent(self,event):
         super().showEvent(event)
@@ -655,6 +692,7 @@ class Hud(MainWindow):
         if not hasattr(self,"_expiry"):
             return
         if event.type()==QEvent.Type.WindowStateChange and self.isMinimized():
+            self._cancel_project()
             self._preview.stop()
             if self.call:
                 self.call.end()
@@ -663,6 +701,7 @@ class Hud(MainWindow):
             self.expire()
 
     def hideEvent(self,event):
+        self._cancel_project()
         self.hud._tmr.stop()
         self._expiry.stop()
         if self.call:
@@ -671,43 +710,147 @@ class Hud(MainWindow):
 
     def closeEvent(self,event):
         self._voice_control.flush()
-        if self.desktop_job:
-            self.desktop_job.cancel()
-            self.desktop_job=None
+        for job in self._window_checks.values():
+            job.cancel()
+        self._window_checks.clear()
         self.disconnect_ai()
         self._persona_fade.finish()
         super().closeEvent(event)
 
     def _context_label(self):
         coding=persona(self._assistant_name) is HADES
+        self._input.setPlaceholderText("Ask or scan this project…" if coding else "Ask or open an app…")
+        if not self._input.text().lstrip().casefold().startswith("/code "):
+            self._draft_link=None
         self._code_btn.setVisible(coding)
         self._code_setup.setVisible(coding)
+        if self._draft_link and coding:
+            self._context_btn.setText("REVIEW DRAFT")
+            return
         if self._engine.currentData()==hades_routes.GLM.model and self._input.text().strip():
             self._context_btn.setText("REVIEW / GLM")
             return
         target="MESSAGE" if self._input.text().strip() else "LIVE"
         self._context_btn.setText("CONTEXT / "+target if coding else "REVIEW CONTEXT   /   "+target)
 
+    def _cancel_project(self):
+        if getattr(self, "_project_job", None):
+            self._project_job.cancel()
+            self._project_job=None
+            if not self.call:
+                self._file_hint.setText("Project scan cancelled.")
+
+    def _scan_project(self,access,query="",*,call=None):
+        if (self.pending or self.call is not call or persona(self._assistant_name) is not HADES
+                or not self.isVisible() or self.isMinimized()):
+            return
+        self._cancel_project()
+        if len(query)>100 or (query and not query.isprintable()):
+            self._log.append_log("SYS: Search for up to 100 printable characters.")
+            return
+        self._log.append_log("SYS: Scanning local project · no upload.")
+        if not call:
+            self._file_hint.setText("Indexing project locally · Esc cancels")
+
+        def run(box):
+            try:
+                _,_,report,_=workspace.index(access,query,box.stop)
+                box.post(access,report,False)
+            except (api.Problem,OSError,ValueError,RuntimeError):
+                box.post(access,"Folder unavailable or moved. Select it again in Code.",True)
+
+        self._project_job=bridge().submit("Index",run,self._scan_result)
+
+    def _scan_result(self,access,message,failed):
+        self._project_job=None
+        if persona(self._assistant_name) is not HADES or not self.isVisible() or self.isMinimized():
+            return
+        self._project_focus=access if not failed and access==workspace.stored() else None
+        self._show_content("Local project",message)
+        result="Could not read the project." if failed else "Project report ready · local only."
+        self._log.append_log("SYS: "+result)
+        if not self.call and not self.pending:
+            self._file_hint.setText(result)
+
+    def _project_request(self,task):
+        if persona(self._assistant_name) is not HADES:
+            self._log.append_log("SYS: Switch to Hades to work with local projects. Nothing sent.")
+            return
+        if self.call or self.pending:
+            self._log.append_log("SYS: Finish the active request before working on the project.")
+            return
+        self._cancel_project()
+        if task.kind=="clarify":
+            self._log.append_log("SYS: Choose the folder in Code. Try “scan this project” or “find checkout in this project”. Nothing sent.")
+            return
+        if task.kind=="forget":
+            try:
+                workspace.remember(None)
+            except (OSError, ValueError):
+                self._log.append_log("SYS: Could not remove the link. Check local settings.")
+                return
+            self._input.clear()
+            self._clear_project_report()
+            self._file_hint.setText("Project link removed. Files unchanged.")
+            return
+        if task.kind in ("edit","open"):
+            self._input.clear()
+            self._open_code(draft=task.query)
+            return
+        access=workspace.stored()
+        if not access:
+            from PyQt6.QtWidgets import QFileDialog
+            folder=QFileDialog.getExistingDirectory(self,"Choose a project to scan locally",str(Path.home()),
+                                                   QFileDialog.Option.DontResolveSymlinks)
+            if not folder:
+                return
+            try:
+                access=workspace.Access.inspect(folder)
+                if QMessageBox.question(self,"Remember this project?",
+                        "Allow Hades to read this project on future project requests?\n"+str(access.root)+
+                        "\nNo = scan once. Use /project forget to revoke. No automatic sharing or edits.",
+                        QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:
+                    workspace.remember(access)
+            except (OSError, ValueError, RuntimeError, api.Problem):
+                self._log.append_log("SYS: Cannot read that project. Choose an owned, non-private folder.")
+                return
+        self._input.clear()
+        self._scan_project(access,task.query)
+
+    def _clear_project_report(self):
+        self._project_focus=None
+        if self._content_title_lbl.text()=="LOCAL PROJECT":
+            self._content_display.clear()
+            self._content_panel.hide()
+
     def _open_code(self, checked=False, *, draft=""):
         if self.call or self.pending or persona(self._assistant_name) is not HADES:
             self._log.append_log("SYS: Finish the current request and switch to Hades for Code.")
             return
+        self._cancel_project()
         from gui.hades_code import CodeDesk
         self._close_setup()
         self._close_controls()
+        linked=workspace.stored()
         dialog=CodeDesk(self,draft)
         try:
             dialog.exec()
         finally:
             dialog.cancel()
             dialog.deleteLater()
+            if linked!=workspace.stored():
+                self._clear_project_report()
 
     def _review_context(self):
         if self.call or self.pending:
             self._log.append_log("SYS: End Live or wait for the current reply before reviewing context.")
             return
         text=self._input.text().strip()
-        if text.startswith("/") or desktop.intent(text):
+        if text and self._draft_link:
+            self._send()
+            return
+        if text.startswith("/") or desktop.intent(text) or workspace.intent(text,linked=bool(workspace.stored())):
             self._log.append_log("SYS: Use a question, or leave the composer empty for Live.")
             return
         if text and self._engine.currentData()==hades_routes.GLM.model:
@@ -767,6 +910,14 @@ class Hud(MainWindow):
         cmd=text.casefold().strip(" .!?")
         role=live_persona(self._assistant_name)
         if text.split(maxsplit=1)[0].casefold()=="/code":
+            if self._draft_link is not None:
+                try:
+                    if workspace.stored()!=self._draft_link:
+                        raise api.Problem("Project link changed.")
+                    self._draft_link.verify()
+                except (OSError, RuntimeError, ValueError, api.Problem):
+                    self._log.append_log("SYS: Project changed. Clear this draft and choose the folder again.")
+                    return
             draft=text[5:].strip()
             if role.name == HADES.name and not self.call and not self.pending:
                 self._input.clear()
@@ -778,10 +929,16 @@ class Hud(MainWindow):
             return
         if isinstance(self.call,Wake):
             self.call.end()
-        if self.call or self.pending:
-            self._log.append_log("SYS: End the call or wait for the current reply.")
+        linked=workspace.stored() if role.name==HADES.name else None
+        task=workspace.intent(text,linked=bool(linked),followup=bool(linked and self._project_focus==linked))
+        self._project_focus=None
+        if task:
+            self._project_request(task)
             return
         target=desktop.intent(text)
+        if self.pending or (self.call and not isinstance(target,desktop.App)):
+            self._log.append_log("SYS: End the call or wait for the current reply.")
+            return
         if target:
             if target!="unsupported":
                 self._input.clear()
@@ -812,7 +969,7 @@ class Hud(MainWindow):
             self._show_content(role.name+" — Local",local)
             return
         if cmd in ("help","/help"):
-            self._log.append_log(f"{role.name}: {role.voice} · /chat setup, /off disconnect, /memory facts, /desktop apps & files, /gpu metrics, /code Hades workspace. Context reviews a draft or Live. F11 fullscreen, F4 voice.")
+            self._log.append_log(f"{role.name}: {role.voice} · /chat setup, /off disconnect, /memory facts, /desktop apps & files, /gpu metrics, /code Hades workspace, /project scan or /project forget. Context reviews a draft or Live. F11 fullscreen, F4 voice.")
             self._input.clear()
             return
         if cmd=="/chat":

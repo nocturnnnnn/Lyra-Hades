@@ -316,12 +316,21 @@ class Call(QObject):
                 or not self.can_review() or not 0<=monotonic()-at<=MAX_AGE):
             return
         from gui.lyra_action_review import ActionReview,describe
+        access=None
+        if getattr(request, "kind", None) in ("project", "draft"):
+            from core.hades_workspace import stored
+            if self.grant.role.name!="HADES" or not (access:=stored()):
+                self.window._log.append_log("SYS: Link a project in Hades Code before requesting project actions.")
+                return
+            if request.kind=="draft" and self.window._input.text():
+                self.window._log.append_log("SYS: Keep your current draft or clear it before requesting a new one.")
+                return
         try:
-            description=describe(request)
-        except (api.Problem,OSError):
+            description=describe(request,access)
+        except (api.Problem,OSError,ValueError,RuntimeError):
             self.window._log.append_log("SYS: Voice action unsupported or app unavailable.")
             return
-        self.review=ActionReview(self,request,description)
+        self.review=ActionReview(self,request,description,access)
         self.review.show()
 
     def samples(self,data):
@@ -538,6 +547,7 @@ class Call(QObject):
         if not active:
             return
         self.window.call=None
+        self.window._cancel_project()
         self.window._voice_control.end_call()
         self.window._set_muted(True)
         self._levels(0.,0.)

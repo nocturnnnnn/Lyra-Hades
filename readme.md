@@ -51,17 +51,19 @@ With Gemini selected, Google processes submitted text and Live audio remotely an
 
 ### Voice actions for one call
 
-1. Leave the composer empty and choose **Review Context / Live** in Lyra or **Context / Live** in Hades. Check **Voice actions this call**. Review the request and select **Start Live**. The F4 shortcut leaves this option off.
+1. Check **Voice actions · next call** in the Command panel, then press **F4** or **Start Live**. The checkbox resets each call. To inspect the prompt first, leave the composer empty and use **Review Context / Live** (Lyra) or **Context / Live** (Hades).
 2. Say one command, then pause. Watch the Command panel for the exact local proposal.
 3. Choose **Allow once** or **Deny** within 12 seconds. Esc, ending the call, switching roles or speaking again can dismiss the proposal. Check the dashboard log for the result.
 
 | Example | What approval does |
 |---|---|
-| `Desktop, open Kitty` | Starts one registered app with no arguments from your home directory. Zen Browser, Dolphin and Antigravity are also supported. |
+| `Run a terminal`, `Open a browser for me` | Starts Kitty or Zen Browser from your home directory with no arguments. Dolphin and Antigravity are also supported. The earlier `Desktop, open Kitty` phrasing still works. |
+| `Scan this project` | Hades displays a local report for the folder you linked. |
+| `Change the title in this project` | Hades copies the approved words into an empty composer as a `/code` draft for the linked folder. End the call and press Enter to inspect the task. |
 | `Desktop, show system status` | Displays local CPU, temperature, RAM and GPU readings. |
 | `Desktop, set voice volume to 40 percent` | Sets playback for this call only, from 0 to 75%. It leaves the system mixer, microphone and saved level unchanged. Moving the slider manually updates the saved level. |
 
-This option asks [Gemini Live](https://aistudio.google.com/api-reference/live) to transcribe the incoming speech it already receives. The app checks the input transcript at the turn boundary against a short command list and recent microphone activity. Late, ambiguous or incomplete speech may produce no proposal. Try one short command again. The app does not save the input transcript or send the approval or local result to Gemini. Model replies and remote tool calls cannot authorize actions.
+This option asks [Gemini Live](https://aistudio.google.com/api-reference/live) to transcribe the incoming speech it already receives. The app checks the input transcript at the turn boundary against a short command list and recent microphone activity. Late, ambiguous or incomplete speech may produce no proposal. Try one short command again. The app discards the input transcript after processing each turn. An approved coding draft stays in the composer until you use or clear it. Neither the approval nor the local result goes back to Gemini. Avoid speaking private content into a Live call. Model replies and remote tool calls cannot authorize actions.
 
 ### What the assistants remember
 
@@ -73,7 +75,7 @@ With the input empty, open **Review Context**. Check only the confirmed name or 
 
 | Try | Result |
 |---|---|
-| `open my browser`, `open a terminal`, `open my file manager`, `open my editor` | Start a verified installation of Zen, Kitty, Dolphin or Antigravity. The log distinguishes process start from a matching active window on Hyprland. |
+| `open my browser`, `open a terminal`, `open my file manager`, `open my editor` | Start a verified installation of Zen, Kitty, Dolphin or Antigravity. The log distinguishes process start, matching active windows and background windows verified by process ID and app class on Hyprland. |
 | `/desktop` or **Setup → Local apps + files** | Pick a registered app. Clicking it starts it immediately without passing arguments. |
 | `/files` | Browse your home folder and preview a small UTF-8 document as plain text. Up returns to the parent folder. |
 | `/gpu` or hover over the GPU dial | Inspect driver-reported load and VRAM when available. Missing counters show as unavailable. |
@@ -89,6 +91,16 @@ Switch to **Hades → Code** or type `/code` followed by a question. This worksp
 1. Check your organization's [Groq limits](https://console.groq.com/docs/rate-limits). Use a **Free** organization with billing disabled. Create a [Groq API key](https://console.groq.com/keys) and enter it under **Code → Key settings → Save / replace**. It goes to the desktop keyring through Secret Service. The app cannot verify account billing, so check before each send. If unsure, cancel.
 2. **Review request** shows the body for `openai/gpt-oss-120b`. Inspect it, check the consent box and choose **Send once**. A provider may process or retain shared content. Local memory, chat history, credentials for other services and Live audio are excluded.
 3. Optionally select OpenRouter in the Code dropdown and save a separate [OpenRouter key](https://openrouter.ai/keys) there. After a quota or availability failure, **Review GLM Free** offers a separate request. You can decline. Hades rechecks the [GLM 5.3 Free endpoint](https://openrouter.ai/api/v1/models/z-ai/glm-5.3:free/endpoints) before sending. Only `z-ai/glm-5.3:free` via `decart/fp4` is allowed, with zero price caps, tool support required and provider fallback disabled. Missing or changed eligibility blocks the request. No paid credits are required. **Forget key** removes the selected provider's local key.
+
+### Ask Hades about a folder
+
+Type **Scan this project** on the Hades dashboard and choose a project under your home folder. **No** scans it once. **Yes** remembers one folder for later requests, including after a restart. You can also select **Code → Choose project → Link**. To switch, select and link another folder. Use **Forget** or `/project forget` to revoke access without changing any source files.
+
+- **Scan this project** builds a fresh local index on demand. The report includes file types, folders, possible entry points, test paths and up to 24 paths. Larger searches show a partial result notice at the scan limit. Open **Code** for the tree.
+- **Find checkout in this project** or `/project checkout` searches paths and content. Matches inside files include the first matching line. Press **Esc** to cancel a dashboard scan.
+- **Fix checkout in this project** opens Code with your task. **Find files for task** ranks files by words in the task, filenames and content. **Add suggestions** selects the files that fit. Review the selection before sending. You can always use `/code` with a custom task.
+
+The link stores the relative folder path and filesystem identity locally. It grants read access for requested scans and opening Code. No provider key is needed to scan. Hades rebuilds the index when asked, without a background watcher. The report is a local inventory, so it can miss files outside the scan rules. Sending a coding request, applying a patch and running tests each require separate approval.
 
 ### Find code and review a request
 
@@ -111,6 +123,8 @@ Hades checks all source snapshots again, writes one file at a time using atomic 
 The runner uses Bubblewrap on Linux and standard-library unittest discovery. It runs in a new network and process namespace with read-only copies of selected files under `/project`, system runtime libraries, a cleared environment and a temporary 4 MiB scratch area. The real project and home are not mounted. Limits include six seconds elapsed, three CPU seconds, 192 MiB address space and 16 KiB of output. There is no package installation, model-triggered execution or automatic host retry. If isolation is unavailable, any manual command shown is for review in a separate sandbox. An exit code describes that run only. Inspect the number of tests and the untrusted output before drawing conclusions.
 
 ## Milestones
+
+- Both dashboards recognize natural app requests in text and opted-in Live calls. Hades adds a revocable project link, on-demand local reports, file suggestions and reviewed spoken task drafts.
 
 - Live action review adds per-call voice proposals, role-colored orbs, a separate mic indicator and improved handling of buffered replies. Synthetic audio and simulated connection tests cover both dashboards. Real-room echo, speech recognition and provider timing need live testing.
 - [Interruptible voice alpha](https://github.com/nocturnnnnn/Lyra-Hades/milestone/1) shipped with the reactive dashboard and per-voice volume. Real-room echo handling still needs field checks.

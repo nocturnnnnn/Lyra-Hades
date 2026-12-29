@@ -19,26 +19,53 @@ class App:
 
 
 APPS = (
-    App("Zen Browser", "zen-browser", ("zen", "browser", "web browser"), ("zen", "zen-browser")),
-    App("Kitty", "kitty", ("terminal", "terminal at home"), ("kitty",)),
+    App("Zen Browser", "zen-browser", ("zen", "browser", "web browser", "internet browser", "default browser"), ("zen", "zen-browser", "zen-bin")),
+    App("Kitty", "kitty", ("terminal", "terminal at home", "terminal emulator", "kitty terminal", "terminal window", "terminal for me at home"), ("kitty",)),
     App("Dolphin", "dolphin", ("file manager", "files"), ("dolphin", "org.kde.dolphin")),
     App("Antigravity", "antigravity-ide", ("editor", "ide", "antigravity ide"), ("antigravity-ide", "antigravity")),
 )
 
 
+def direct_command(text):
+    """Trim a small set of spoken courtesies, never extract an embedded command."""
+    if (type(text) is not str or not text.isascii() or not text.isprintable()
+            or len(text) > 240):
+        return ""
+    line = " ".join(text.lower().split()).rstrip(" .!?")
+    line = re.sub(r"^(?:(?:hey|hi|hello)[, ]+)?(?:(?:lyra|hades)[, ]+)?"
+                  r"(?:(?:please|tolong)[, ]+)?(?:(?:can|could|would|will) you |"
+                  r"i (?:want|need) you to |would you mind )?(?:please[, ]+)?", "", line)
+    return re.sub(r"(?:,? for me)?(?:,? please)?(?:,? (?:lyra|hades))?$", "", line)
+
+
+def launch_intent(text):
+    line = direct_command(text)
+    match = re.fullmatch(r"(?:open(?: up)?|launch|start(?: up)?|run|execute|fire up|bring up|"
+                         r"buka(?:kan)?|jalankan) (?:(?:the|a|an|my) )?(?:new )?([a-z -]+)", line)
+    if match:
+        for app in APPS:
+            if match[1] in (app.name.lower(), app.program, *app.aliases):
+                return app
+    return None
+
+
 def intent(text):
     """Called only on direct composer text. Never parse model or file output."""
-    line = " ".join(text.casefold().split()).rstrip(" .!?")
+    app = launch_intent(text)
+    if app:
+        return app
+    line = direct_command(text)
     if line in ("/desktop", "/apps", "/files", "/gpu", "gpu status"):
         return "/gpu" if line == "gpu status" else line
-    line = re.sub(r"^(?:(?:lyra|hades)[, ]+)?(?:(?:can|could|would) you )?(?:please )?", "", line)
+    if not line:
+        return ("unsupported" if re.match(r"(?i)^\s*(?:open|launch|run|start|execute)\b", text) else None)
     if not re.match(r"^(?:open|launch|start|run|execute|show|browse)\b", line):
         return None
     target = re.sub(r"^\w+\s+(?:(?:the|a|an|my) )?", "", line)
-    target = re.sub(r"(?: for me)?(?:,? please)?$", "", target)
-    for app in APPS:
-        if target in (app.name.lower(), app.program, *app.aliases):
-            return app
+    if line.startswith(("show ", "browse ")):
+        for app in APPS:
+            if target in (app.name.lower(), app.program, *app.aliases):
+                return app
     if target in ("home", "home folder", "file", "folder", "directory", "document"):
         return "/files"
     if target in ("desktop", "apps", "applications"):

@@ -10,9 +10,16 @@ from core.lyra_voice_actions import APPROVAL_TTL, Request
 from gui.theme import C
 
 
-def describe(request):
+def describe(request, access=None):
     if type(request) is not Request or not request.valid():
         raise api.Problem("Unsupported voice action.")
+    if request.kind in ("project", "draft"):
+        if access is None:
+            raise api.Problem("Link a project in Hades Code first.")
+        root = access.verify()
+        if request.kind == "draft":
+            return f"Copy to Hades Code draft · {root}\n{request.query}\nNo send or edit."
+        return f"Scan locally · {root}" + (f"\nFind ‘{request.query}’" if request.query else "")
     if request.kind == "launch":
         path = desktop.launch_path(request.app)
         return f"Open {request.app.name} · {path}\nNo arguments · start in home"
@@ -23,10 +30,11 @@ def describe(request):
 
 class ActionReview(QWidget):
     """No shared Yes button. An older click cannot authorize a new proposal."""
-    def __init__(self, call, request, description):
+    def __init__(self, call, request, description, access=None):
         home = call.window
         super().__init__(home._cmd_panel)
         self.call = call
+        self.access = access
         self.request = request
         self.description = description
         self.deadline = monotonic() + APPROVAL_TTL
@@ -86,21 +94,35 @@ class ActionReview(QWidget):
         home = call.window
         call.check()
         if (not call.can_review() or not self.isVisible() or monotonic() >= self.deadline
-                or home.pending or home.desktop_job or call.grant.digest != api.reviewed()):
+                or home.pending or call.grant.digest != api.reviewed()):
             self.dismiss("unavailable or expired")
             return
         request = self.request
         try:
-            if describe(request) != self.description:
+            if self.access is not None:
+                from core.hades_workspace import stored
+                if stored() != self.access or home._assistant_name != "HADES":
+                    self.dismiss("project access changed")
+                    return
+            if request.kind == "draft" and home._input.text():
+                self.dismiss("composer occupied")
+                return
+            if describe(request, self.access) != self.description:
                 self.dismiss("target changed")
                 return
-        except (OSError, api.Problem):
+        except (OSError, ValueError, RuntimeError, api.Problem):
             self.dismiss("target unavailable")
             return
         if not self.dismiss("approved once"):
             return
         if request.kind == "launch":
             home._launch_app(request.app)
+        elif request.kind == "project":
+            home._scan_project(self.access, request.query, call=call)
+        elif request.kind == "draft":
+            home._draft_link = self.access
+            home._input.setText("/code " + request.query)
+            home._log.append_log("SYS: Draft ready. End Live and press Enter to review in Hades Code.")
         elif request.kind == "volume":
             home._voice_control.for_call(request.percent)
             home._log.append_log(f"SYS: Live volume · {home.voice_volume}% for this call.")

@@ -33,10 +33,19 @@ def launch(app):
     return pid
 
 
+class WindowCheck:
+    """Tag each reply for the GUI without holding a widget on a worker thread."""
+    def __init__(self, box, app):
+        self.stop, self.box, self.app = box.stop, box, app
+
+    def post(self, message):
+        self.box.post(self.app, message)
+
+
 def verify_window(box, app, pid):
     """A started process may exit or hand off to an existing window."""
     if "HYPRLAND_INSTANCE_SIGNATURE" in os.environ:
-        for delay in (.2, .45, .85, 1.4):
+        for delay in (.18, .32, .65, 1., 1.4, 2., 3., 3.):
             if box.stop.wait(delay):
                 return
             try:
@@ -47,6 +56,19 @@ def verify_window(box, app, pid):
                     same = window.get("pid") == pid
                     box.post(app.name + (" · launched window active." if same else " · matching window active."))
                     return
+                # The user can switch focus while the application starts. For
+                # background windows require both the launched PID and class.
+                result = subprocess.run(["/usr/bin/hyprctl", "-j", "clients"],
+                                        timeout=.6, capture_output=True, check=True)
+                clients = json.loads(result.stdout)
+                if isinstance(clients, list):
+                    for client in clients:
+                        if (client.get("mapped") and client.get("pid") == pid
+                                and str(client.get("class")).casefold() in app.classes):
+                            number = client.get("workspace", {}).get("id")
+                            suffix = f" on workspace {number}" if type(number) is int and number > 0 else ""
+                            box.post(app.name + " · launched window verified" + suffix + ".")
+                            return
             except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
                 break
     box.post(app.name + " · process started. Window not verified.")

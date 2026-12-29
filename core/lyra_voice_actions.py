@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import re
 from time import monotonic
 
-from core.lyra_desktop import APPS, App
+from core.lyra_desktop import APPS, App, launch_intent
 
 MAX_TEXT = 128
 MAX_AGE = 8
@@ -15,9 +15,22 @@ class Request:
     kind: str
     app: App | None = None
     percent: int | None = None
+    query: str = ""
 
     def valid(self):
         if type(self.kind) is not str:
+            return False
+        if self.kind == "draft":
+            from core.hades_workspace import intent
+            if (self.app is not None or self.percent is not None or type(self.query) is not str
+                    or not re.fullmatch(r"[A-Za-z0-9_ ,.-]{1,127}[.!?]?", self.query)):
+                return False
+            task = intent(self.query)
+            return task is not None and task.kind == "edit"
+        if self.kind == "project":
+            return (self.app is None and self.percent is None and type(self.query) is str
+                    and re.fullmatch(r"[a-zA-Z0-9_. -]{0,60}", self.query) is not None)
+        if self.query != "":
             return False
         if self.kind == "launch":
             return self.percent is None and any(self.app is app for app in APPS)
@@ -31,6 +44,15 @@ def parse(text):
     if (type(text) is not str or len(text)>MAX_TEXT or not text.isascii() or
             not text.isprintable()):
         return None
+    line = re.sub(r"^desktop[,.]? +", "", text.strip(), flags=re.I)
+    app = launch_intent(line)
+    if app:
+        return Request("launch", app=app)
+    from core.hades_workspace import intent
+    task = intent(line)
+    if task and task.kind in ("scan", "edit"):
+        request = Request("project" if task.kind == "scan" else "draft", query=task.query)
+        return request if request.valid() else None
     match = re.fullmatch(r"desktop[,.]? +([a-z0-9 %]+)[.!]?", text.strip().lower())
     if not match:
         return None
@@ -40,11 +62,6 @@ def parse(text):
     level = re.fullmatch(r"set (?:the )?voice volume (?:to )?([1-9]?\d) ?(?:%|percent)", command)
     if level and int(level[1]) <= 75:
         return Request("volume", percent=int(level[1]))
-    opening = re.fullmatch(r"(?:open|launch) (?:(?:my|the|a) )?([a-z ]+)", command)
-    if opening:
-        for app in APPS:
-            if opening[1] in (app.name.lower(), *app.aliases):
-                return Request("launch", app=app)
     return None
 
 

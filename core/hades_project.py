@@ -225,7 +225,7 @@ def selection(files):
     return tuple(files)
 
 
-def search(root, query, stop):
+def search(root, query, stop, *, visit_source=None, expected_root=None):
     """Return path metadata only. Bounded, literal search in checked snapshots."""
     query = query.strip().casefold()
     if len(query) > 100:
@@ -275,12 +275,17 @@ def search(root, query, stop):
                                            if query in line.casefold()), 0)
                             if not number:
                                 continue
+                        if visit_source:
+                            visit_source(item)
                         hits.append((rel, number))
                 except (OSError, ValueError, Problem):
                     continue
         return False
 
     with home_folder(root) as fd:
+        info = os.fstat(fd)
+        if expected_root is not None and (info.st_dev, info.st_ino) != expected_root:
+            raise Problem("The approved project changed. Choose its folder again.")
         limited = visit(fd, "", [])
     if stop.is_set():
         raise Problem("Search cancelled.")

@@ -45,11 +45,15 @@ class Review(QDialog):
         layout.addWidget(self.notes)
         self.actions=QCheckBox("Voice actions this call · Gemini transcribes input. Each action needs a click.")
         self.actions.setVisible(not text)
-        self.actions.setToolTip("Only during this call. No local transcript saved. Reconnect leaves this off.")
+        if not text and getattr(home, "_voice_actions", None):
+            self.actions.setChecked(home._voice_actions.isChecked())
+        self.actions.setToolTip("One call only. Only a coding request you approve can be copied into the composer.")
         self.actions.toggled.connect(self.refresh)
         layout.addWidget(self.actions)
-        self.examples=QLabel("Say “Desktop, open Kitty”, “Desktop, show system status” or "
-                             "“Desktop, set voice volume to 40 percent” (0–75%, this call only).")
+        self.examples=QLabel("Say “Run a terminal”, “Open a browser for me”, “Desktop, show system status” or "
+                             "“Desktop, set voice volume to 40 percent” (0–75%, this call only)."
+                             + (" Hades can scan a linked project or copy a spoken coding task to a draft."
+                                if role.name=="HADES" else ""))
         self.examples.setWordWrap(True)
         layout.addWidget(self.examples)
         if not text:
