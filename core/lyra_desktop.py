@@ -20,12 +20,12 @@ class App:
 
 APPS = (
     App("Zen Browser", "zen-browser",
-        ("zen", "browser", "web browser", "internet browser", "default browser", "default web browser",
+        ("zen", "zen web browser", "browser", "web browser", "internet browser", "default browser", "default web browser",
          "browser window", "browser web", "peramban", "peramban web"),
         ("zen", "zen-browser", "zen-bin")),
     App("Kitty", "kitty",
         ("terminal", "terminal at home", "terminal emulator", "kitty terminal", "terminal window",
-         "terminal for me at home", "terminal app"), ("kitty",)),
+         "terminal for me at home", "terminal app", "terminal emulator kitty", "kitty terminal emulator", "terminal window at home"), ("kitty",)),
     App("Dolphin", "dolphin",
         ("file manager", "files", "dolphin file manager", "pengelola berkas", "pengelola file",
          "manajer berkas", "manajer file"), ("dolphin", "org.kde.dolphin")),
@@ -33,16 +33,29 @@ APPS = (
         ("editor", "ide", "antigravity ide", "anti gravity", "code editor", "editor kode"),
         ("antigravity-ide", "antigravity")),
 )
+# Static IDs are independent of the actual installed programs. No filesystem
+# inventory, active window information or binary names go into the Live schema.
+APP_IDS = dict(zip(("browser", "terminal", "files", "editor"), APPS))
+APP_IDS.update({
+    "spotify": App("Spotify", "spotify", ("spotify music",), ("spotify",)),
+    "discord": App("Discord", "discord", ("discord app",), ("discord",)),
+    "office": App("LibreOffice", "libreoffice", ("libre office", "office suite"),
+                  ("libreoffice", "libreoffice-startcenter", "soffice")),
+    "steam": App("Steam", "steam", ("steam client",), ("steam",)),
+})
+REGISTERED = tuple(APP_IDS.values())
 MAX_LAUNCHES = 3
-_ALIASES = {alias: app for app in APPS for alias in (app.name.lower(), app.program, *app.aliases)}
+_ALIASES = {alias: app for app in REGISTERED for alias in (app.name.lower(), app.program, *app.aliases)}
 _PREFIX = re.compile(
-    r"^(?:(?:hey|hi|hello|okay|ok|hai|halo|hei)[,.]? )?(?:(?:lyra|hades|desktop)[,.]? )?"
+    r"^(?:(?:hey|hi|hello|okay|ok|alright|hai|halo|hei)[,.!?]? )?(?:(?:lyra|hades|desktop)[,.!?]? )?"
     r"(?:(?:please|tolong|mohon),? )?"
     r"(?:(?:(?P<mind>would you mind)|(?:can|could|would|will) you|i (?:want|need) you to"
     r"|i(?:'d| would) like (?:you )?to|(?:bisa|boleh)(?:kah)?(?: kamu)?),? )?"
-    r"(?:(?:please|tolong|bantu|coba),? )?(?:(?:just|go ahead and) )?")
+    r"(?:(?:please|tolong|bantu|coba|kindly),? )?(?:(?:just|go ahead and|actually|try to|help me|"
+    r"maybe|langsung|sekalian) )?")
 _SUFFIX = re.compile(
     r"(?:,? (?:for me|(?:untuk|buat) (?:saya|aku)|untukku|buatku))?"
+    r"(?:,? (?:now|right now|on my (?:computer|laptop|desktop|pc)|sekarang))?"
     r"(?:,? (?:please|dong|ya))?(?:,? (?:lyra|hades))?$")
 _LAUNCH = re.compile(
     r"^(?:open(?: up)?|launch|start(?: up)?|run|execute|fire up|bring up|pull up|"
@@ -62,6 +75,9 @@ def direct_command(text):
     """Trim a small set of spoken courtesies, never extract an embedded command."""
     line = " ".join(spoken_text(text).lower().split()).rstrip(" .!?")
     line = re.sub(r" *, *", ", ", line)
+    line = re.sub(r"^(?:um|uh|well|okay|alright),? ", "", line)
+    line = re.sub(r"^(?:hey,? )?(lyra|hades)[,.!?] +", r"\1 ", line)
+    line = re.sub(r"^((?:hey |hi )?(?:lyra|hades))[, ]+(?:uh|um)[, ]+", r"\1, ", line)
     prefix = _PREFIX.match(line)
     line = line[prefix.end():]
     if prefix["mind"]:
@@ -69,7 +85,8 @@ def direct_command(text):
         verb = {"opening": "open", "launching": "launch", "starting": "start",
                 "running": "run", "bringing": "bring", "pulling": "pull"}.get(word, word)
         line = verb + space + rest
-    return _SUFFIX.sub("", line)
+    line = _SUFFIX.sub("", line)
+    return re.sub(r" (?:right now|on my (?:computer|laptop|desktop|pc)|directly|sekarang)$", "", line)
 
 
 def launch_targets(text):
@@ -85,8 +102,10 @@ def launch_targets(text):
             return ()
         if verb:
             part = part[verb.end():]
-        name = re.sub(r"^(?:(?:me|saya|aku) )?(?:(?:the|a|an|my|sebuah) )?(?:new )?(?:aplikasi )?", "", part)
-        app = _ALIASES.get(re.sub(r" (?:saya|aku|for me)$", "", name))
+        name = re.sub(r"^(?:(?:me|saya|aku) )?(?:(?:the|a|an|my|sebuah) )?(?:new )?(?:aplikasi |app |application |program )?", "", part)
+        name = re.sub(r"^(?:uh|um),? (?:the |a )?", "", name)
+        name = re.sub(r" (?:saya|aku|for me)$", "", name)
+        app = _ALIASES.get(name) or _ALIASES.get(re.sub(r" (?:app|application|program)$", "", name))
         if app is None or app in targets:
             return ()
         targets.append(app)
@@ -115,7 +134,7 @@ def intent(text):
         return None
     target = re.sub(r"^\w+\s+(?:(?:the|a|an|my) )?", "", line)
     if line.startswith(("show ", "browse ")):
-        for app in APPS:
+        for app in REGISTERED:
             if target in (app.name.lower(), app.program, *app.aliases):
                 return app
     if target in ("home", "home folder", "file", "folder", "directory", "document"):
@@ -131,7 +150,7 @@ def intent(text):
 
 
 def launch_path(app):
-    if not any(app is known for known in APPS) or os.geteuid() != os.getuid() or not os.getuid():
+    if not any(app is known for known in REGISTERED) or os.geteuid() != os.getuid() or not os.getuid():
         raise Problem("Use a registered app in a normal user session.")
     path = Path("/usr/bin") / app.program
     try:

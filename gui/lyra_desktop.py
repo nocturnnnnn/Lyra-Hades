@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 
 from PyQt6.QtCore import Qt, QProcess, QProcessEnvironment
-from PyQt6.QtWidgets import (QDialog, QLabel, QPushButton, QListWidget, QPlainTextEdit,
+from PyQt6.QtWidgets import (QGridLayout, QDialog, QLabel, QPushButton, QListWidget, QPlainTextEdit,
                              QVBoxLayout, QHBoxLayout)
 from core import lyra_desktop as desktop
 from gui.theme import C
@@ -89,9 +89,9 @@ class Desktop(QDialog):
             f"QPushButton:disabled {{color:{C.TEXT_DIM}}}")
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("OPEN APP    /    Starts immediately, with no file or command arguments"))
-        apps = QHBoxLayout()
+        apps = QGridLayout()
         layout.addLayout(apps)
-        for app in desktop.APPS:
+        for i, app in enumerate(desktop.REGISTERED):
             button = QPushButton(app.name)
             button.setAutoDefault(False)
             try:
@@ -100,7 +100,7 @@ class Desktop(QDialog):
                 button.setToolTip(str(exc))
                 button.setEnabled(False)
             button.clicked.connect(lambda _, a=app: self.choose(a))
-            apps.addWidget(button)
+            apps.addWidget(button, i // 4, i % 4)
         nav = QHBoxLayout()
         layout.addLayout(nav)
         home = QPushButton("Browse home")

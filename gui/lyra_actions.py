@@ -57,6 +57,10 @@ class Actions(QWidget):
             grid.addWidget(b, i//2, i%2)
             self.shortcuts.append(b)
         body.addLayout(grid)
+        self.hands_free = action_button("Hands-free apps · Off",
+            "Allow clear spoken requests to open trusted apps during manual Live calls. Click to change.")
+        self.hands_free.clicked.connect(home._toggle_hands_free)
+        body.addWidget(self.hands_free)
         self.project = action_button("Scan project", "Scan a linked project locally, or choose a folder")
         self.project.clicked.connect(home._project_shortcut)
         body.addWidget(self.project)
@@ -87,6 +91,7 @@ class Actions(QWidget):
             f"Voice actions   {'On' if call.grant.voice_actions else 'Off'}\n"
             f"No transcript at turn end   {call.input_pending}   ·   Late matches   {call.late_matches}\n"
             f"Other speech or unmatched commands   {call.missed}\n"
+            f"Hands-free launch requests   {call.direct_count}   ·   App tool requests   {call.tool_count}\n"
             f"Proposals   {call.proposals}   ·   Approved   {call.approved}\n"
             f"First audio packet to player write   {wait}\n"
             f"Estimated gaps   {stats['gap_count']}   ·   Longest   {stats['max_gap_ms']} ms\n"
@@ -99,7 +104,7 @@ class Actions(QWidget):
         self.last_call = self.timing(call, elapsed)
         stats = call.playout.stats()
         self.details.setText("Activity  ·  Last call")
-        self.update_state(f"Call ended · Approved {call.approved}/{call.proposals} · Audio gaps {stats['gap_count']} (est.)")
+        self.update_state(f"Call ended · Direct {call.direct_count} · Approved {call.approved}/{call.proposals} · Gaps {stats['gap_count']} (est.)")
 
     def show_details(self):
         rows = [f"{t}   {text}" for t, text in reversed(self.events)]

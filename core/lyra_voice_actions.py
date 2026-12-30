@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import re
 from time import monotonic
 
-from core.lyra_desktop import APPS, MAX_LAUNCHES, App, launch_targets, spoken_text
+from core.lyra_desktop import REGISTERED, MAX_LAUNCHES, App, launch_targets, spoken_text
 
 MAX_TEXT = 128
 MAX_AGE = 8
@@ -33,7 +33,7 @@ class Request:
         if self.kind == "launches":
             return (self.app is None and self.percent is None and not self.query
                     and 2 <= len(self.apps) <= MAX_LAUNCHES
-                    and all(any(app is known for known in APPS) for app in self.apps)
+                    and all(any(app is known for known in REGISTERED) for app in self.apps)
                     and len(set(self.apps)) == len(self.apps))
         if self.apps:
             return False
@@ -52,7 +52,7 @@ class Request:
         if self.query != "":
             return False
         if self.kind == "launch":
-            return self.percent is None and any(self.app is app for app in APPS)
+            return self.percent is None and any(self.app is app for app in REGISTERED)
         if self.kind == "volume":
             return self.app is None and type(self.percent) is int and 0 <= self.percent <= 75
         return self.kind == "status" and self.app is None and self.percent is None

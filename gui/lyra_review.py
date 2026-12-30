@@ -43,7 +43,9 @@ class Review(QDialog):
         self.notes.setVisible(not text)
         self.notes.setToolTip("Optional output transcription. No microphone transcript or audio saved. Excerpts can be inaccurate.")
         layout.addWidget(self.notes)
-        self.actions=QCheckBox("Voice actions this call · Gemini transcribes input. Each action needs a click.")
+        self.direct=bool(not text and getattr(home,"_direct_apps",False) and api.hands_free_saved(self.digest))
+        self.actions=QCheckBox("Voice actions · Gemini transcribes input. "+
+                               ("Trusted app launches are hands-free." if self.direct else "Approve each action."))
         self.actions.setVisible(not text)
         if not text and getattr(home, "_voice_actions", None):
             self.actions.setChecked(home._voice_actions.isChecked())
@@ -150,7 +152,7 @@ class Review(QDialog):
             self.save_fields.setToolTip("Select only owner name and preferences to save. Uncheck one-use items first.")
         self.examples.setVisible(not self.text and self.actions.isChecked())
         payload=(api.chat_body(self.role,self.text,self.context) if self.text else
-                 api.setup(self.role,self.context,self.notes.isChecked(),self.actions.isChecked()))
+                 api.setup(self.role,self.context,self.notes.isChecked(),self.actions.isChecked(),self.direct and self.actions.isChecked()))
         if self.raw.isChecked():
             content=json.dumps(payload,indent=2,ensure_ascii=False)
         else:
@@ -159,7 +161,7 @@ class Review(QDialog):
             message=body["contents"][0]["parts"] if self.text else []
             header="Message" if self.text else f"Live audio · {self.role.voice}"
             if not self.text and self.actions.isChecked():
-                header+=" · input transcription on · approval required"
+                header+=" · input transcription on · "+("hands-free apps" if self.direct else "approval required")
             parts=[header,self.text] if self.text else [header]
             if self.context:
                 parts.append((message or instructions)[0 if self.text else 1]["text"])

@@ -1,22 +1,22 @@
-"""One utterance, at most one review. Nothing in here can run a tool."""
+"""Coordinate unordered Live input, app requests and response boundaries."""
 from time import monotonic
 
 from core.lyra_voice_actions import InputTurn
 
 
 class ActionTurns:
-    """Coordinate input transcriptions with independent generation/playback events.
+    """Only a strict match from inputTranscription can request hands-free launch.
 
-    Gemini's inputTranscription is distinct from interimInputTranscription. It
-    may arrive in several parts, even after a response. Never read output as
-    instructions. A proposal still needs fresh local speech and a human click.
+    A function call is an untrusted suggestion, never evidence of what the user
+    actually said. Tool output, model speech and interim ASR are not input.
     """
 
     SETTLE = .55
     LATE = 1.25
 
-    def __init__(self, notify):
+    def __init__(self, notify, hands_free=False):
         self.notify = notify
+        self.hands_free = hands_free is True
         self.words = InputTurn()
         self.reset()
 
@@ -24,17 +24,31 @@ class ActionTurns:
         self.words.reset()
         self.last_input = self.closed_at = None
         self.started = self.offered = self.changed = False
-        self.previous = False
+        self.previous = self.generated = False
+        self.suggestion = self.proposed = self.late_hint = None
+
+    def cancel(self):
+        self.words.reset()
+        self.late_hint = None
+        self.offered = self.changed = True
+        self.notify("action_cancelled", None)
+
+    def suggest(self, request):
+        if self.changed:
+            return
+        if self.suggestion or self.offered:
+            if request != (self.suggestion or self.proposed):
+                self.cancel()
+            return
+        self.suggestion = request
+        self.started = True
+        self.poll()
 
     def add(self, fragment):
         if self.previous:
-            # An ASR suffix can cross a turn boundary. Withdraw the old
-            # ticket without discarding fresh audio for the next request.
             self.previous = False
             self.notify("withdraw_action", None)
         if self.offered:
-            # A late suffix must invalidate a still-visible approval, never
-            # turn an amended transcript into a second action.
             if not self.changed:
                 self.notify("action_changed", None)
                 self.changed = True
@@ -42,12 +56,28 @@ class ActionTurns:
         self.words.add(fragment)
         self.last_input = monotonic()
 
+    def _check(self, request):
+        if self.suggestion and self.suggestion != request:
+            self.cancel()
+            return False
+        return True
+
+    def _automatic(self, request):
+        return self.hands_free and request and request.kind in ("launch", "launches")
+
     def poll(self, *, responding=False, generated=False):
-        """Offer a complete match before the assistant finishes *playing*."""
+        """Offer an early match without waiting for audio playback to finish."""
+        self.generated |= generated
         self.started |= responding or generated
+        now = monotonic()
+        if self.late_hint and self.last_input is None and not self.started and now-self.closed_at >= self.LATE:
+            # Wait for unordered transcription before offering a review-only
+            # tool suggestion. Never promote a suggestion into input text.
+            self.notify("late_suggestion", self.late_hint)
+            self.late_hint = self.closed_at = None
+            self.previous = True
         if self.offered or self.last_input is None:
             return
-        now = monotonic()
         late = (not self.started and self.closed_at is not None
                 and 0 <= self.last_input - self.closed_at <= self.LATE)
         if not self.started and not late:
@@ -55,33 +85,47 @@ class ActionTurns:
         if now - self.last_input < self.SETTLE and not generated:
             return
         request = self.words.peek()
-        if request is None:
+        if request is None or not self._check(request):
             return
         if late:
-            # The provider already sent turnComplete for this utterance. Its
-            # next input belongs to a new turn, not an amendment to wait for.
-            # Still withdraw the preceding ticket on any new input.
+            if self.late_hint and self.late_hint != request:
+                self.cancel()
+                return
+            # A transcript trailing a completed response has ambiguous turn
+            # ownership. Qt checks the prior turn's separate speech evidence.
             self.reset()
             self.previous = True
             self.notify("late_action", request)
             return
+        direct = self._automatic(request)
+        if direct and not self.generated:
+            return
         self.offered = True
+        self.proposed = request
         self.words.reset()
-        self.notify("action_ready", request)
+        self.notify("direct_launch" if direct else "action_ready", request)
 
     def close(self):
-        """Complete a turn, allowing only a short, speech-bound late reply."""
+        """Finish at most one action, with fresh speech checked again in Qt."""
         request = None
         missing = not self.offered and not self.words.has_input
+        hint = self.suggestion if missing else None
         if missing:
             self.notify("await_input", None)
         elif not self.offered:
             request = self.words.peek()
             if request is None:
                 self.notify("action_missed", self.words.issue)
+            elif not self._check(request):
+                request = None
+            elif self._automatic(request):
+                self.notify("direct_launch", request)
+                self.offered = True
+                request = None
         previous = self.offered or request is not None or self.previous
         self.reset()
         self.previous = previous
         if missing:
             self.closed_at = monotonic()
+            self.late_hint = hint
         return request

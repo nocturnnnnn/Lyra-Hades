@@ -242,6 +242,7 @@ class Hud(MainWindow):
         self._window_checks={}
         self._project_job=None
         self._project_focus=None
+        self._direct_apps=False
         self.local_actions=Actions(self)
         self._tasks_stack.widget(0).widget().layout().insertWidget(0,self.local_actions)
         self._tasks_empty.hide()
@@ -256,7 +257,7 @@ class Hud(MainWindow):
         opts.addWidget(self._voice_actions,1)
         opts.addWidget(self._remember_actions)
         self._voice_actions.setToolTip("Gemini transcribes this call. Try “open a browser for me”. "
-                                       "Each action needs Allow once. Hades can copy an approved task to a draft.")
+                                       "Trusted apps follow Hands-free apps in Tasks. Other actions need approval.")
         self._voice_actions.setStyleSheet("QCheckBox {color:"+C.TEXT+";padding:2px;}"
             "QCheckBox::indicator:unchecked {border:1px solid "+C.TEXT_DIM+";background:"+C.BG+";}"
             "QCheckBox::indicator:checked {border:1px solid "+C.TEXT+";background:"+C.TEXT+";}")
@@ -434,6 +435,7 @@ class Hud(MainWindow):
         if previous!=self.digest:
             self.recent.clear()
         self._action_scope=api.actions_saved(self.digest)
+        self._direct_apps=api.hands_free_saved(self.digest)
         self._voice_actions.setChecked(self._action_scope)
         self.ready_hint()
 
@@ -441,6 +443,44 @@ class Hud(MainWindow):
         super()._refresh_tasks()
         if hasattr(self,"local_actions"):
             self._tasks_empty.hide()
+
+    def _toggle_hands_free(self):
+        enable=not self._direct_apps
+        digest=self.digest
+        if enable:
+            if self.call or self.pending or not digest:
+                self.local_actions.update_state("Set up Gemini and finish Live before enabling.")
+                return
+            names=", ".join(a.name for a in desktop.REGISTERED)
+            decision=QMessageBox.question(self,"Hands-free app launches",
+                "Let Lyra and Hades open these apps without a click when Voice actions is on?\n\n"
+                +names+"\n\nDirect spoken requests only, with no arguments. Anyone within "
+                "mic range could trigger them. Gemini transcribes speech. No files, commands or "
+                "results are sent by the launcher. Wake and reconnect are excluded. "
+                "Use this button to turn it off at any time.",
+                QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if (decision!=QMessageBox.StandardButton.Yes or self.call or self.pending
+                    or digest!=self.digest):
+                return
+        else:
+            self._direct_apps=False
+            if self.call:
+                self.call.cancel_review()
+            self._sync_action_controls()
+        try:
+            api.save_hands_free(digest,enable)
+            if api.hands_free_saved(digest)!=enable:
+                raise OSError
+        except (OSError,ValueError,api.Problem):
+            self.local_actions.update_state("Hands-free off this session. Could not save. Check setup.")
+            return
+        self._direct_apps=enable
+        self._sync_action_controls()
+        self.local_actions.update_state("Hands-free ready with Voice actions enabled." if enable else
+                                        "Hands-free off. Spoken launches need approval.")
+        if self.call and not enable:
+            self._file_hint.setText("Hands-free off · approval required · F4 ends Live")
 
     def _save_action_preference(self):
         if self.call or self.pending or not self.digest:
@@ -451,7 +491,7 @@ class Hud(MainWindow):
             ask=QMessageBox.question(self,"Remember voice actions?",
                 "Use Gemini input transcription for future manual calls with Lyra and Hades? "
                 "Google receives live audio and may use free-tier data for training. "
-                "Each action still needs your approval on screen. No microphone starts now. "
+                "App launches follow Hands-free apps in Tasks. Other actions need approval. No mic starts now. "
                 "This excludes reconnects and wake calls. Use Forget to revoke.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
@@ -463,12 +503,17 @@ class Hud(MainWindow):
             self._file_hint.setText("Could not change the saved preference. Check setup and permissions.")
             return
         self._action_scope=enable
+        if not enable:
+            self._direct_apps=False
         self._voice_actions.setChecked(enable)
         self._action_hint(enable)
         self.local_actions.update_state("Voice actions saved for manual calls." if enable else "Saved voice actions removed.")
 
     def _sync_action_controls(self):
         self._voice_options.setVisible(not self.call)
+        direct=self.local_actions.hands_free
+        direct.setText("Hands-free apps · "+("On" if self._direct_apps else "Off"))
+        direct.setEnabled(self._direct_apps or bool(self.digest and not self.call and not self.pending))
         self._remember_actions.setText("Forget" if self._action_scope else "Remember")
         self._remember_actions.setEnabled(bool(self.digest) and (self._action_scope or self._voice_actions.isChecked()))
         self._voice_actions.setText("Voice actions · saved" if self._action_scope and self._voice_actions.isChecked()
@@ -533,7 +578,8 @@ class Hud(MainWindow):
         if self.call or self.pending:
             return
         if checked:
-            self._file_hint.setText("Gemini transcribes the next call. Approve each action on screen.")
+            self._file_hint.setText("Gemini transcribes the next call. "+(
+                "Direct app launches on." if self._direct_apps else "Approve actions on screen."))
         else:
             self._file_hint.setText("Voice actions off for the next call. Typed commands still work.")
 
@@ -556,7 +602,7 @@ class Hud(MainWindow):
         self.disconnect_ai()
         self.recent.clear()
         self.digest=None
-        self._action_scope=False
+        self._action_scope=self._direct_apps=False
         self._voice_actions.setChecked(False)
         self.ready_hint()
         try:
@@ -616,12 +662,15 @@ class Hud(MainWindow):
         self._engine_status("GEMINI LIVE")
         grant=api.Grant(self.digest,api.LIVE,live_persona(self._assistant_name),
                         retry_until if retry_until is not None else monotonic()+900,True,extra,voice_notes,
-                        bool(voice_actions and retry_until is None))
+                        bool(voice_actions and retry_until is None),
+                        bool(voice_actions and retry_until is None and self._direct_apps
+                             and api.hands_free_saved(self.digest)))
         self.call=Call(self,grant)
         self._voice_actions.setChecked(self._action_scope)
-        self._voice_options.hide()
+        self._sync_action_controls()
         self.local_actions.details.setText("Activity  ·  This call")
-        self.local_actions.update_state("Live · actions by approval." if grant.voice_actions else
+        self.local_actions.update_state("Live · trusted app launches on." if grant.hands_free else
+                                  "Live · actions by approval." if grant.voice_actions else
                                   "Live · voice actions off. Type a command or enable before F4.")
         self.call.reconnected=retry_until is not None
         self.expire()
@@ -692,7 +741,7 @@ class Hud(MainWindow):
     def _launch_targets(target):
         apps=(target,) if isinstance(target,desktop.App) else target
         if (type(apps) is tuple and 1<=len(apps)<=desktop.MAX_LAUNCHES and
-                all(any(a is known for known in desktop.APPS) for a in apps)
+                all(any(a is known for known in desktop.REGISTERED) for a in apps)
                 and len(set(apps))==len(apps)):
             return apps
         return ()
@@ -1107,8 +1156,8 @@ class Hud(MainWindow):
         if cmd in ("help","/help"):
             self._show_content("Dashboard guide",
                 "Type “open a terminal and a browser” to start both immediately.\n"
-                "For spoken commands, check Voice actions before F4. Each operation needs Allow once.\n"
-                "Use Remember to keep transcription enabled for future manual calls.\n\n"
+                "Enable Voice actions before F4. Tasks → Hands-free apps opens named apps without a click.\n"
+                "Remember saves transcription for manual calls. Other actions still need approval.\n\n"
                 "/desktop   Apps and local file viewer\n/gpu   System graphics\n"
                 "/activity   Local actions and last call timings\n/memory   Review saved facts\n"
                 "/chat   Gemini setup\n/off   Disconnect\nF4   Start or end Live\nEsc   Interrupt\n\n"

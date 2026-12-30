@@ -150,6 +150,12 @@ class Call(QObject):
         self.speech_at=self.late_speech=None
         self.proposals=self.approved=self.missed=0
         self.input_pending=self.late_matches=0
+        self.direct_count=self.tool_count=0
+        self.launch_history=deque(maxlen=8)
+        self.queued_launch=None
+        self.launch_delay=QTimer(self)
+        self.launch_delay.setSingleShot(True)
+        self.launch_delay.timeout.connect(self._run_direct)
         self.meter=QTimer(self)
         self.meter.timeout.connect(self.tick)
         self.mic=deque(maxlen=20)
@@ -294,7 +300,7 @@ class Call(QObject):
         self.window._set_muted(False)
         extra=" · reply excerpts on" if self.grant.voice_notes else ""
         if self.grant.voice_actions:
-            extra+=" · voice actions by approval"
+            extra+=" · hands-free apps" if self.grant.hands_free else " · voice actions by approval"
         else:
             extra+=" · voice actions off"
         self.window._file_hint.setText(api.LIVE+" · mic on"+extra+" · F4 ends call")
@@ -310,10 +316,70 @@ class Call(QObject):
                 and not self.window._muted and self.window.isVisible() and not self.window.isMinimized()
                 and monotonic()<self.expires)
 
+    def _cancel_launch(self):
+        self.launch_delay.stop()
+        self.queued_launch=None
+
     def cancel_review(self):
+        self._cancel_launch()
         self.speech_at=self.late_speech=None
         if self.review is not None:
             self.review.dismiss("cancelled")
+
+    def _direct_allowed(self):
+        return (self.can_review() and self.grant.hands_free is True
+                and self.window._direct_apps and not self.window.pending
+                and not self.skip and self.review is None
+                and api.hands_free_saved(self.grant.digest))
+
+    def _queue_direct(self,request):
+        from core.lyra_voice_actions import Request
+        from gui.lyra_action_review import describe
+        if (type(request) is not Request or request.kind not in ("launch","launches")
+                or not request.valid() or self.queued_launch or not self.can_review()):
+            return
+        now=monotonic()
+        if self.speech_at is None or not 0<=now-self.speech_at<=MAX_AGE:
+            self.window.local_actions.update_state("No recent speech match. Please repeat the app name.")
+            return
+        if (not self._direct_allowed() or
+                (len(self.launch_history)==self.launch_history.maxlen and now-self.launch_history[0][0]<60)):
+            self.finish_request(request)
+            return
+        at,self.speech_at=self.speech_at,None
+        if any(req==request and now-t<2 for t,req in self.launch_history):
+            self.window.local_actions.update_state("Repeated launch skipped.")
+            return
+        try:
+            target=describe(request)
+        except (api.Problem,OSError,ValueError,RuntimeError):
+            self.window.local_actions.update_state("Cannot verify the app. Nothing opened.")
+            return
+        self.queued_launch=(request,at,target)
+        # Let a trailing correction, cancellation, mute or Esc withdraw the
+        # request before starting a process. No sleeps on the GUI thread.
+        self.launch_delay.start(400)
+
+    def _run_direct(self):
+        from gui.lyra_action_review import describe
+        entry=self.queued_launch
+        self._cancel_launch()
+        if not entry or not self.current():
+            return
+        request,at,target=entry
+        self.check()
+        if not self._direct_allowed() or not 0<=monotonic()-at<=MAX_AGE:
+            return
+        try:
+            if describe(request)!=target:
+                raise api.Problem("Target changed.")
+        except (api.Problem,OSError,ValueError,RuntimeError):
+            self.window.local_actions.update_state("App changed or unavailable. Nothing opened.")
+            return
+        self.launch_history.append((monotonic(),request))
+        self.direct_count+=1
+        self.window._log.append_log("SYS: Hands-free · direct app request matched.")
+        self.window._launch_apps(request.apps or (request.app,))
 
     def finish_request(self,request):
         # Consume the speech evidence even on ordinary or rejected turns.
@@ -367,7 +433,7 @@ class Call(QObject):
             self.mic.append(self.duplex.filter_input(part,at))
             if (self.grant.voice_actions and self.duplex.last_speech==at
                     and self.duplex.voiced_span>=.08):
-                if self.review is not None:
+                if self.review is not None or self.queued_launch:
                     self.cancel_review()
                 self.late_speech=None
                 self.speech_at=at
@@ -473,9 +539,17 @@ class Call(QObject):
             self.check()
             if self.current() and not self.rec:
                 self.device(True)
+        elif kind=="app_request":
+            self.tool_count+=1
+        elif kind=="direct_launch":
+            self._queue_direct(data)
+        elif kind=="action_cancelled":
+            self.cancel_review()
+            self.window.local_actions.update_state("App request cancelled or inconsistent. Nothing opened.")
         elif kind=="action_ready":
             self.finish_request(data)
         elif kind=="withdraw_action":
+            self._cancel_launch()
             if self.review is not None:
                 self.review.dismiss("input changed")
         elif kind=="action_changed":
@@ -491,12 +565,17 @@ class Call(QObject):
             if self.can_review() and self.speech_at is not None and not self.skip:
                 self.late_speech=(self.speech_at,monotonic())
                 self.input_pending+=1
-        elif kind=="late_action":
+        elif kind in ("late_action","late_suggestion"):
             late,self.late_speech=self.late_speech,None
             if late and self.speech_at is None and 0<=monotonic()-late[1]<=2.1:
                 self.speech_at=late[0]
-                self.late_matches+=1
-                self.finish_request(data)
+                if kind=="late_action":
+                    self.late_matches+=1
+                if (kind=="late_action" and self.grant.hands_free and
+                        getattr(data,"kind","") in ("launch","launches")):
+                    self._queue_direct(data)
+                else:
+                    self.finish_request(data)
             elif self.can_review():
                 self.window.local_actions.update_state("Could not match the turn. Please repeat the command.")
         elif kind=="caption" and self.grant.voice_notes and not self.skip:
