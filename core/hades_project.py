@@ -1,6 +1,6 @@
 """Bounded local source snapshots. No provider requests or project execution."""
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import unified_diff
 import os
 from pathlib import Path
@@ -20,6 +20,7 @@ EXTENSIONS = frozenset((
     ".md", ".txt", ".json", ".toml", ".xml", ".vue", ".svelte",
 ))
 MAX_FILES, MAX_BYTES, MAX_TOTAL = 6, 12000, 36000
+SEARCH_BYTES = 128 * 1024
 _EXCLUDED = {"build", "dist", "vendor", "coverage", "target", "out", "bin", "obj",
              "cache", "node_modules", "site-packages", "__pycache__", "generated", "logs",
              "env", "venv", "runtime", "backups", "sessions", "credentials"}
@@ -190,6 +191,8 @@ def test(path, text):
 
 
 def _snapshot(root, path, folder):
+    if os.stat(path.name, dir_fd=folder, follow_symlinks=False).st_size > MAX_BYTES:
+        raise Problem("Only files up to 12,000 bytes can be shared or edited. Try local search.")
     text, meta = _read(folder, path.name, MAX_BYTES)
     if meta.st_dev != os.fstat(folder).st_dev or meta.st_mode & 0o111:
         raise Problem("Executable or external source excluded.")
@@ -202,9 +205,15 @@ def _identity(meta):
 
 
 def validate(path, text):
+    if not isinstance(text, str) or len(text.encode()) > MAX_BYTES:
+        raise Problem("Only source up to 12,000 bytes can be shared or edited.")
+    _check_content(text)
+
+
+def _check_content(text):
     safe_text(text)
-    if len(text.encode()) > MAX_BYTES or "\r" in text or text.startswith("#!"):
-        raise Problem("Only non-executable UTF-8 text with LF endings up to 12,000 bytes.")
+    if "\r" in text or text.startswith("#!"):
+        raise Problem("Only non-executable UTF-8 text with LF endings is supported.")
     if re.search(r"(?i)\b(?:gh[pousr]_|github_pat_|AKIA|sk-|AIza|xox[baprs]-)[\w-]{10,}|"
                  r"(?:password|passwd|secret|api[_.-]?key|authorization|token)\s*[:=]|"
                  r"(?i:https?://)[^/\s]+:[^/\s]+@", text):
@@ -218,35 +227,63 @@ def inspect(root, path):
 
 
 def selection(files):
-    if (not 1 <= len(files) <= MAX_FILES or len({s.root for s in files}) != 1
+    if (not 1 <= len(files) <= MAX_FILES or
+            any(not isinstance(s, Source) or len(s.text.encode()) > MAX_BYTES for s in files)
+            or len({s.root for s in files}) != 1
             or len({s.path for s in files}) != len(files)
             or sum(len(s.text.encode()) for s in files) > MAX_TOTAL):
         raise Problem("Choose up to six different files from one project, 36,000 bytes total.")
     return tuple(files)
 
 
-def search(root, query, stop, *, visit_source=None, expected_root=None):
-    """Return path metadata only. Bounded, literal search in checked snapshots."""
+@dataclass
+class ScanStats:
+    """Local inventory only. Excluded names and file contents are never retained."""
+    checked: int = 0
+    excluded: int = 0
+    unsupported: int = 0
+    oversized: int = 0
+    search_only: set = field(default_factory=set)
+    limit: str = ""
+
+
+def search(root, query, stop, *, visit_source=None, expected_root=None, inventory=None):
+    """Return path metadata. Larger sources are searchable only in a local inventory."""
     query = query.strip().casefold()
     if len(query) > 100:
         raise Problem("Use a shorter search.")
     root = project(root)
     hits, seen, budget = [], 0, 0
+    stats = inventory if inventory is not None else ScanStats()
+    size_limit = SEARCH_BYTES if inventory is not None else MAX_BYTES
     deadline = time.monotonic() + 2
+
+    def stopped():
+        if stop.is_set():
+            raise Problem("Search cancelled.")
+        if len(hits) >= 180:
+            stats.limit = "180 results"
+        elif budget >= 2_000_000:
+            stats.limit = "2 MB of source"
+        elif time.monotonic() >= deadline:
+            stats.limit = "2 seconds"
+        return bool(stats.limit)
 
     def visit(fd, prefix, parents):
         nonlocal seen, budget
         rules = parents + [(prefix, _rules(fd))]
         device = os.fstat(fd).st_dev
+        folders = []
         with os.scandir(fd) as listing:
             for entry in listing:
-                if (stop.is_set() or seen >= 3000 or len(hits) >= 180 or
-                        budget >= 2_000_000 or time.monotonic() >= deadline):
+                if stopped() or seen >= 3000:
+                    stats.limit = stats.limit or "3,000 entries"
                     return True
                 seen += 1
                 name = entry.name
                 rel = prefix + name
                 if not _safe(name) or len(rel) > 400:
+                    stats.excluded += 1
                     continue
                 try:
                     info = entry.stat(follow_symlinks=False)
@@ -254,32 +291,61 @@ def search(root, query, stop, *, visit_source=None, expected_root=None):
                     if (info.st_uid != os.getuid() or info.st_dev != device
                             or any(_ignored(rel[len(base):] + ("/_" if directory else ""), pats)
                                    for base, pats in rules)):
+                        stats.excluded += 1
                         continue
                     if directory and rel.count("/") < 8:
-                        child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                        try:
-                            meta = os.fstat(child)
-                            if (meta.st_ino == info.st_ino and meta.st_dev == device
-                                    and visit(child, rel + "/", rules)):
-                                return True
-                        finally:
-                            os.close(child)
-                    elif (stat.S_ISREG(info.st_mode) and info.st_size <= MAX_BYTES and
-                          Path(name).suffix.lower() in EXTENSIONS and info.st_nlink == 1
-                          and not info.st_mode & 0o6111):
-                        budget += info.st_size
-                        item = _snapshot(root, root / rel, fd)
-                        number = 0
-                        if query and query not in rel.casefold():
-                            number = next((n for n,line in enumerate(item.text.splitlines(),1)
-                                           if query in line.casefold()), 0)
-                            if not number:
-                                continue
-                        if visit_source:
-                            visit_source(item)
-                        hits.append((rel, number))
+                        folders.append((name, info.st_ino))
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o6111:
+                        stats.excluded += 1
+                        continue
+                    if Path(name).suffix.lower() not in EXTENSIONS:
+                        stats.unsupported += 1
+                        continue
+                    if info.st_size > size_limit:
+                        stats.oversized += 1
+                        continue
+                    if budget + info.st_size > 2_000_000:
+                        stats.limit = "2 MB of source"
+                        return True
+                    budget += info.st_size
+                    text, meta = _read(fd, name, info.st_size)
+                    if (_identity(meta) != _identity(info) or meta.st_size != info.st_size):
+                        stats.excluded += 1
+                        continue
+                    _check_content(text)
+                    stats.checked += 1
+                    number = 0
+                    if query and query not in rel.casefold():
+                        number = next((n for n,line in enumerate(text.splitlines(),1)
+                                       if query in line.casefold()), 0)
+                        if not number:
+                            continue
+                    if meta.st_size > MAX_BYTES:
+                        # No Source, callback or selectable snapshot for large files.
+                        stats.search_only.add(rel)
+                    elif visit_source:
+                        visit_source(Source(root, root / rel, text, _identity(meta)))
+                    hits.append((rel, number))
                 except (OSError, ValueError, Problem):
-                    continue
+                    stats.excluded += 1
+        # Process top-level files before subtrees so a large dependency directory
+        # cannot hide the project's entry points and manifests.
+        for name, inode in sorted(folders):
+            if stopped():
+                return True
+            try:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    meta = os.fstat(child)
+                    if meta.st_ino != inode or meta.st_dev != device or meta.st_uid != os.getuid():
+                        stats.excluded += 1
+                    elif visit(child, prefix + name + "/", rules):
+                        return True
+                finally:
+                    os.close(child)
+            except (OSError, ValueError, Problem):
+                stats.excluded += 1
         return False
 
     with home_folder(root) as fd:

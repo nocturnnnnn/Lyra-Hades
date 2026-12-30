@@ -9,11 +9,11 @@ import subprocess
 from threading import Event
 from time import monotonic
 
-from PyQt6.QtCore import QObject,QProcess,QTimer
+from PyQt6.QtCore import QObject,QProcess,Qt,QTimer
 from gui.lyra_workers import bridge, MAX_PACKET, MAX_BURST
 from PyQt6.QtWidgets import QDialog,QComboBox,QFormLayout,QDialogButtonBox,QLabel
 from core import lyra_transport as api
-from core.lyra_audio import Duplex, speaker_pcm, rms
+from core.lyra_audio import Duplex, Playout, speaker_pcm, rms
 from core.lyra_voice_actions import MAX_AGE
 from memory import config_manager as config
 
@@ -147,7 +147,9 @@ class Call(QObject):
         self.last_barge=-100.
         self.transport_closed=Event()
         self.review=None
-        self.speech_at=None
+        self.speech_at=self.late_speech=None
+        self.proposals=self.approved=self.missed=0
+        self.input_pending=self.late_matches=0
         self.meter=QTimer(self)
         self.meter.timeout.connect(self.tick)
         self.mic=deque(maxlen=20)
@@ -158,11 +160,13 @@ class Call(QObject):
         self.targets=(config.get_input_device(),config.get_output_device())
         self.partial=b""
         self.input_tail=b""
-        self.output=bytearray()
+        self.playout=Playout()
+        self.output=self.playout.pcm
         self.gain=None
         self.feed=QTimer(self)
-        self.feed.setInterval(20)
-        self.feed.timeout.connect(self._play)
+        self.feed.setTimerType(Qt.TimerType.PreciseTimer)
+        self.feed.setInterval(self.playout.TICK_MS)
+        self.feed.timeout.connect(self._feed)
         self.capturing=False
         self.warmup=QTimer(self)
         self.warmup.setSingleShot(True)
@@ -291,6 +295,8 @@ class Call(QObject):
         extra=" · reply excerpts on" if self.grant.voice_notes else ""
         if self.grant.voice_actions:
             extra+=" · voice actions by approval"
+        else:
+            extra+=" · voice actions off"
         self.window._file_hint.setText(api.LIVE+" · mic on"+extra+" · F4 ends call")
         self.window._mute_btn.set_look("mic","END CALL","RED")
 
@@ -305,7 +311,7 @@ class Call(QObject):
                 and monotonic()<self.expires)
 
     def cancel_review(self):
-        self.speech_at=None
+        self.speech_at=self.late_speech=None
         if self.review is not None:
             self.review.dismiss("cancelled")
 
@@ -313,14 +319,19 @@ class Call(QObject):
         # Consume the speech evidence even on ordinary or rejected turns.
         at,self.speech_at=self.speech_at,None
         if (request is None or at is None or self.skip or self.review is not None
-                or not self.can_review() or not 0<=monotonic()-at<=MAX_AGE):
+                or not self.can_review()):
+            return
+        if not 0<=monotonic()-at<=MAX_AGE:
+            self.window.local_actions.update_state("Voice command expired. Please repeat it.")
             return
         from gui.lyra_action_review import ActionReview,describe
         access=None
         if getattr(request, "kind", None) in ("project", "draft"):
             from core.hades_workspace import stored
             if self.grant.role.name!="HADES" or not (access:=stored()):
-                self.window._log.append_log("SYS: Link a project in Hades Code before requesting project actions.")
+                hint="End Live, then choose a project in Hades."
+                self.window.local_actions.update_state(hint)
+                self.window._log.append_log("SYS: "+hint)
                 return
             if request.kind=="draft" and self.window._input.text():
                 self.window._log.append_log("SYS: Keep your current draft or clear it before requesting a new one.")
@@ -328,8 +339,11 @@ class Call(QObject):
         try:
             description=describe(request,access)
         except (api.Problem,OSError,ValueError,RuntimeError):
+            self.window.local_actions.update_state("Voice target unavailable. Check Apps or the linked project.")
             self.window._log.append_log("SYS: Voice action unsupported or app unavailable.")
             return
+        self.proposals+=1
+        self.window.local_actions.update_state("Review the exact action in Command.")
         self.review=ActionReview(self,request,description,access)
         self.review.show()
 
@@ -338,7 +352,7 @@ class Call(QObject):
         # PipeWire can split one sound into arbitrarily small packets. Keep
         # a fixed 20 ms analysis window around playback and its acoustic tail.
         # Outside playback retain the direct path, including the first sample.
-        filtering=now < self.duplex.end + .24
+        filtering=bool(self.output) or now < self.duplex.end + .24
         data=self.input_tail+data
         self.input_tail=b""
         step=640 if filtering else 1280
@@ -355,47 +369,62 @@ class Call(QObject):
                     and self.duplex.voiced_span>=.08):
                 if self.review is not None:
                     self.cancel_review()
+                self.late_speech=None
                 self.speech_at=at
             # Do not wait for a round trip, even during an open server turn.
-            if self.speaking and (self.duplex.near_speech>=.08 or self.duplex.voiced_span>=.10):
+            if ((self.speaking or self.output)
+                    and (self.duplex.near_speech>=.08 or self.duplex.voiced_span>=.10)):
                 self.last_barge=at
                 self.interrupt()
+                # Interrupting playback drops the previous approval. The
+                # newly detected speaker still needs to be able to ask for one.
+                if self.grant.voice_actions:
+                    self.speech_at=at
+
+    def _feed(self):
+        self.playout.timer(monotonic())
+        self._play()
+
+    def _drain(self):
+        self.playout.final=True
+        if self.output:
+            self._play()
 
     def _play(self):
         if not self.current() or not self.player or not self.output:
             self.feed.stop()
             return
         now=monotonic()
-        # Keep most queued PCM here, not in the PipeWire stdin buffer. This
-        # makes gain changes effective mid-answer and Esc drops unsent sound.
-        lead=max(0., self.duplex.end-now-self.duplex.LATENCY)
-        target=.10 if lead else .20
-        size=min(len(self.output), max(0,int((target-lead)*24000))*2)
-        if size and (size>=960 or size==len(self.output)):
+        write_end=self.duplex.end-self.duplex.LATENCY
+        size=self.playout.size(now,write_end)
+        if size:
             volume=getattr(self.window,"voice_volume",55)
             if type(volume) is not int or not 0<=volume<=100:
                 volume=55
             data=speaker_pcm(bytes(self.output[:size]),volume,self.gain)
-            del self.output[:size]
-            self.gain=volume
-            if not self.duplex.enqueue(data,now):
-                self.end("Playback backlog. Call stopped.")
-                return
             if self.player.write(data)!=len(data):
                 self.end("Speaker write failed. Check Audio devices.")
                 return
             if not self.current():
                 return
+            now=monotonic()
+            self.playout.accepted(size,now,write_end)
+            self.gain=volume
+            # Meter and echo reference start at the accepted write. Audio
+            # still in pre-roll cannot be the source of a microphone echo.
+            if not self.duplex.enqueue(data,now):
+                self.end("Playback backlog. Call stopped.")
+                return
             if not self.speaking:
                 self.speaking=True
                 self.playing_since=now
-                self.duplex.near_speech=self.duplex.voiced_span=0.
             # Queued digital silence (or zero gain) is not audible speech.
             if not self.window.hud.speaking and rms(data) > .002:
                 self.window._apply_state("SPEAKING")
         if not self.output:
             self.feed.stop()
         elif not self.feed.isActive():
+            self.playout.last_tick=now
             self.feed.start()
 
     def _levels(self,mic,out):
@@ -444,6 +473,32 @@ class Call(QObject):
             self.check()
             if self.current() and not self.rec:
                 self.device(True)
+        elif kind=="action_ready":
+            self.finish_request(data)
+        elif kind=="withdraw_action":
+            if self.review is not None:
+                self.review.dismiss("input changed")
+        elif kind=="action_changed":
+            self.cancel_review()
+            self.window.local_actions.update_state("Request changed. Please repeat the command.")
+        elif kind=="action_missed" and self.can_review() and self.speech_at is not None:
+            self.missed+=1
+            if data=="expired":
+                self.window.local_actions.update_state("Voice command expired. Please repeat it.")
+        elif kind=="await_input":
+            # ASR can trail turnComplete. Do not let it consume a new utterance.
+            self.late_speech=None
+            if self.can_review() and self.speech_at is not None and not self.skip:
+                self.late_speech=(self.speech_at,monotonic())
+                self.input_pending+=1
+        elif kind=="late_action":
+            late,self.late_speech=self.late_speech,None
+            if late and self.speech_at is None and 0<=monotonic()-late[1]<=2.1:
+                self.speech_at=late[0]
+                self.late_matches+=1
+                self.finish_request(data)
+            elif self.can_review():
+                self.window.local_actions.update_state("Could not match the turn. Please repeat the command.")
         elif kind=="caption" and self.grant.voice_notes and not self.skip:
             self.reply_open=True
             self.caption=(self.caption+data)[:1200]
@@ -457,7 +512,8 @@ class Call(QObject):
                 self.device(False)
             if not self.current():
                 return
-            ahead=max(0.,self.duplex.end-monotonic()-self.duplex.LATENCY)
+            now=monotonic()
+            ahead=max(0.,self.duplex.end-now-self.duplex.LATENCY)
             pending=max(self.player.bytesToWrite(),int(ahead*48000))
             if not data or len(data)>MAX_PACKET or len(data)%2:
                 self.end("Invalid audio packet or playback backlog. Call stopped.")
@@ -466,7 +522,9 @@ class Call(QObject):
                 self.interrupt()
                 self.window._log.append_log("SYS: Playback queue full. Reply skipped. Live is still connected.")
                 return
-            self.output.extend(data)
+            if not self.speaking and not self.output:
+                self.duplex.near_speech=self.duplex.voiced_span=0.
+            self.playout.offer(data,now,pending)
             self._play()
         elif kind=="notice":
             self.cancel_review()
@@ -474,27 +532,39 @@ class Call(QObject):
             self.window._file_hint.setText("Gemini is closing this connection soon · F4 ends call")
             self.window._log.append_log("SYS: Gemini sent a connection expiry notice.")
         elif kind=="interrupt":
+            # A server acknowledgement of a recent *local* barge-in can
+            # trail its last syllable. Preserve only that new evidence.
+            barge=self.speech_at
             self.cancel_review()
             self.remote_interrupts+=1
             now=monotonic()
             since=self.playing_since
+            if since is None and self.output:
+                since=self.playout.arrival
             heard=max(self.duplex.last_speech,self.last_barge)
             recent=now-heard<=.55 and (since is None or heard>=since)
             if not recent:
                 self.unmatched+=1
             # The server has stopped generating either way. Preserve only
             # already delivered audio when current mic samples show silence.
-            if (not recent and self.capturing and self.speaking and since is not None
+            if (not recent and self.capturing and since is not None
                     and self.duplex.last_input>=since+self.duplex.LATENCY
                     and now-self.duplex.last_input<=.15 and not self.skip):
                 self.draining=True
                 self.preserved+=1
+                self._drain()
             elif self.phase!="connecting":
                 self.interrupt()
+            if (barge is not None and self.last_barge<=barge<=now
+                    and now-self.last_barge<=.55 and self.can_review()):
+                self.speech_at=barge
             self.caption=""
             self.reply_open=False
             self.skip=False
         elif kind=="turn":
+            self._drain()
+            if not self.current():
+                return
             self.finish_request(data)
             self.reply_open=False
             if self.grant.voice_notes and self.caption.strip() and not self.skip:
@@ -509,7 +579,7 @@ class Call(QObject):
     def kill(self,attr):
         if attr=="player":
             self.feed.stop()
-            self.output.clear()
+            self.playout.reset()
             self.gain=None
         p=getattr(self,attr)
         setattr(self,attr,None)
@@ -552,6 +622,8 @@ class Call(QObject):
         self.window._set_muted(True)
         self._levels(0.,0.)
         elapsed=max(0,int(monotonic()-self.started))
+        if self.grant and hasattr(self.window,"local_actions"):
+            self.window.local_actions.call_summary(self,elapsed)
         self.window._log.append_log(f"SYS: {reason} Mic off. {elapsed//60}:{elapsed%60:02d} elapsed.")
         if self.remote_interrupts or self.duplex.echo_blocks or self.duplex.noise_blocks:
             self.window._log.append_log(

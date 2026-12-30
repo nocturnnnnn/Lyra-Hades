@@ -19,47 +19,99 @@ class App:
 
 
 APPS = (
-    App("Zen Browser", "zen-browser", ("zen", "browser", "web browser", "internet browser", "default browser"), ("zen", "zen-browser", "zen-bin")),
-    App("Kitty", "kitty", ("terminal", "terminal at home", "terminal emulator", "kitty terminal", "terminal window", "terminal for me at home"), ("kitty",)),
-    App("Dolphin", "dolphin", ("file manager", "files"), ("dolphin", "org.kde.dolphin")),
-    App("Antigravity", "antigravity-ide", ("editor", "ide", "antigravity ide"), ("antigravity-ide", "antigravity")),
+    App("Zen Browser", "zen-browser",
+        ("zen", "browser", "web browser", "internet browser", "default browser", "default web browser",
+         "browser window", "browser web", "peramban", "peramban web"),
+        ("zen", "zen-browser", "zen-bin")),
+    App("Kitty", "kitty",
+        ("terminal", "terminal at home", "terminal emulator", "kitty terminal", "terminal window",
+         "terminal for me at home", "terminal app"), ("kitty",)),
+    App("Dolphin", "dolphin",
+        ("file manager", "files", "dolphin file manager", "pengelola berkas", "pengelola file",
+         "manajer berkas", "manajer file"), ("dolphin", "org.kde.dolphin")),
+    App("Antigravity", "antigravity-ide",
+        ("editor", "ide", "antigravity ide", "anti gravity", "code editor", "editor kode"),
+        ("antigravity-ide", "antigravity")),
 )
+MAX_LAUNCHES = 3
+_ALIASES = {alias: app for app in APPS for alias in (app.name.lower(), app.program, *app.aliases)}
+_PREFIX = re.compile(
+    r"^(?:(?:hey|hi|hello|okay|ok|hai|halo|hei)[,.]? )?(?:(?:lyra|hades|desktop)[,.]? )?"
+    r"(?:(?:please|tolong|mohon),? )?"
+    r"(?:(?:(?P<mind>would you mind)|(?:can|could|would|will) you|i (?:want|need) you to"
+    r"|i(?:'d| would) like (?:you )?to|(?:bisa|boleh)(?:kah)?(?: kamu)?),? )?"
+    r"(?:(?:please|tolong|bantu|coba),? )?(?:(?:just|go ahead and) )?")
+_SUFFIX = re.compile(
+    r"(?:,? (?:for me|(?:untuk|buat) (?:saya|aku)|untukku|buatku))?"
+    r"(?:,? (?:please|dong|ya))?(?:,? (?:lyra|hades))?$")
+_LAUNCH = re.compile(
+    r"^(?:open(?: up)?|launch|start(?: up)?|run|execute|fire up|bring up|pull up|"
+    r"(?:mem)?buka(?:kan|in)?|jalan(?:kan|in)) ")
+_JOIN = re.compile(r"(?:,? (?:and then|and also|and|then|dan juga|dan kemudian|dan|lalu|kemudian|sama|serta) |, )")
+
+
+def spoken_text(text, limit=240):
+    """Only normalize typographic apostrophes. Keep other punctuation for strict parsing."""
+    if type(text) is not str or len(text) > limit:
+        return ""
+    text = text.replace("’", "'")
+    return text if text.isascii() and text.isprintable() else ""
 
 
 def direct_command(text):
     """Trim a small set of spoken courtesies, never extract an embedded command."""
-    if (type(text) is not str or not text.isascii() or not text.isprintable()
-            or len(text) > 240):
-        return ""
-    line = " ".join(text.lower().split()).rstrip(" .!?")
-    line = re.sub(r"^(?:(?:hey|hi|hello)[, ]+)?(?:(?:lyra|hades)[, ]+)?"
-                  r"(?:(?:please|tolong)[, ]+)?(?:(?:can|could|would|will) you |"
-                  r"i (?:want|need) you to |would you mind )?(?:please[, ]+)?", "", line)
-    return re.sub(r"(?:,? for me)?(?:,? please)?(?:,? (?:lyra|hades))?$", "", line)
+    line = " ".join(spoken_text(text).lower().split()).rstrip(" .!?")
+    line = re.sub(r" *, *", ", ", line)
+    prefix = _PREFIX.match(line)
+    line = line[prefix.end():]
+    if prefix["mind"]:
+        word, space, rest = line.partition(" ")
+        verb = {"opening": "open", "launching": "launch", "starting": "start",
+                "running": "run", "bringing": "bring", "pulling": "pull"}.get(word, word)
+        line = verb + space + rest
+    return _SUFFIX.sub("", line)
+
+
+def launch_targets(text):
+    """Resolve the whole utterance or nothing. Only the first app requires a verb."""
+    parts = _JOIN.split(direct_command(text), maxsplit=MAX_LAUNCHES)
+    if len(parts) > MAX_LAUNCHES:
+        return ()
+    targets = []
+    for part in parts:
+        part = re.sub(r"^(?:please|tolong) ", "", part)
+        verb = _LAUNCH.match(part)
+        if not verb and not targets:
+            return ()
+        if verb:
+            part = part[verb.end():]
+        name = re.sub(r"^(?:(?:me|saya|aku) )?(?:(?:the|a|an|my|sebuah) )?(?:new )?(?:aplikasi )?", "", part)
+        app = _ALIASES.get(re.sub(r" (?:saya|aku|for me)$", "", name))
+        if app is None or app in targets:
+            return ()
+        targets.append(app)
+    return tuple(targets)
 
 
 def launch_intent(text):
-    line = direct_command(text)
-    match = re.fullmatch(r"(?:open(?: up)?|launch|start(?: up)?|run|execute|fire up|bring up|"
-                         r"buka(?:kan)?|jalankan) (?:(?:the|a|an|my) )?(?:new )?([a-z -]+)", line)
-    if match:
-        for app in APPS:
-            if match[1] in (app.name.lower(), app.program, *app.aliases):
-                return app
-    return None
+    """Compatibility for callers that can handle only one app."""
+    apps = launch_targets(text)
+    return apps[0] if len(apps) == 1 else None
 
 
 def intent(text):
     """Called only on direct composer text. Never parse model or file output."""
-    app = launch_intent(text)
-    if app:
-        return app
+    if type(text) is not str:
+        return None
+    apps = launch_targets(text)
+    if apps:
+        return apps[0] if len(apps) == 1 else apps
     line = direct_command(text)
     if line in ("/desktop", "/apps", "/files", "/gpu", "gpu status"):
         return "/gpu" if line == "gpu status" else line
     if not line:
         return ("unsupported" if re.match(r"(?i)^\s*(?:open|launch|run|start|execute)\b", text) else None)
-    if not re.match(r"^(?:open|launch|start|run|execute|show|browse)\b", line):
+    if not _LAUNCH.match(line) and not re.match(r"^(?:open|launch|start|run|execute|show|browse)\b", line):
         return None
     target = re.sub(r"^\w+\s+(?:(?:the|a|an|my) )?", "", line)
     if line.startswith(("show ", "browse ")):

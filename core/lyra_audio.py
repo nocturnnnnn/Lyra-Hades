@@ -29,6 +29,89 @@ def speaker_pcm(pcm, percent, previous=None):
     return np.rint(wave).astype("<i2").tobytes()
 
 
+class Playout:
+    """Pace 24 kHz mono s16 against Duplex's clock, not a count of Qt ticks.
+
+    The caller checks the combined queue bound before offering each packet.
+    Leave the bulk of long answers here, still interruptible and unscaled.
+    """
+    TICK_MS = 20
+    LEAD_MS = 200
+    START_MS = 120
+
+    def __init__(self):
+        self.pcm = bytearray()
+        self.reserve_ms = self.START_MS
+        self.first_write_ms = None
+        self.gaps = self.max_gap_ms = self.max_feed_delay_ms = 0
+        self.peak_bytes = self.written = 0
+        self.reset()
+
+    def reset(self):
+        self.pcm.clear()
+        self.arrival = None
+        self.started = False
+        self.final = True
+        self.last_tick = None
+
+    def offer(self, pcm, now, pending):
+        if self.final and not self.pcm:
+            self.arrival = now
+            self.started = False
+        self.final = False
+        self.pcm.extend(pcm)
+        self.peak_bytes = max(self.peak_bytes, len(self.pcm) + pending)
+
+    def timer(self, now):
+        if self.last_tick is not None:
+            late = round((now - self.last_tick) * 1000) - self.TICK_MS
+            self.max_feed_delay_ms = max(self.max_feed_delay_ms, late)
+        self.last_tick = now
+
+    def size(self, now, write_end):
+        # Count samples, not floating-point byte fractions. A nominal 20 ms
+        # refill must not slip an entire tick because of rounding.
+        lead = max(0, round((write_end - now) * 24000))
+        if (not self.started and not self.final and not lead
+                and len(self.pcm) < self.reserve_ms * 48
+                and now < self.arrival + self.reserve_ms / 1000):
+            return 0
+        count = min(len(self.pcm), max(0, self.LEAD_MS * 24 - lead) * 2)
+        if count < self.TICK_MS * 48:
+            # Batch fragments, but never strand the last partial frame.
+            if count < len(self.pcm) or (not self.final and lead > self.TICK_MS * 24):
+                return 0
+        return count
+
+    def accepted(self, count, now, write_end):
+        """Called only after QProcess accepted the entire write."""
+        if not self.started:
+            if self.first_write_ms is None:
+                self.first_write_ms = round((now - self.arrival) * 1000)
+            self.started = True
+            self.reserve_ms = max(self.START_MS, self.reserve_ms - self.TICK_MS)
+        else:
+            gap = round((now - write_end) * 1000)
+            if gap > 0:
+                self.gaps += 1
+                self.max_gap_ms = max(self.max_gap_ms, gap)
+                # Adapt the next small opening. Never force a second wait
+                # mid-sentence, or hold a short reply past its turn boundary.
+                self.reserve_ms = min(self.LEAD_MS, self.reserve_ms + gap)
+        del self.pcm[:count]
+        self.written += count
+
+    def stats(self):
+        """Local timing estimates only. No content or device identifiers.
+
+        Gaps refer to an exhausted feed timeline within a reply, not measured
+        hardware underruns. First write starts at the first received PCM.
+        """
+        return dict(first_write_ms=self.first_write_ms, gap_count=self.gaps,
+                    max_gap_ms=self.max_gap_ms, max_feed_delay_ms=self.max_feed_delay_ms,
+                    peak_buffer_ms=round(self.peak_bytes / 48), written_ms=round(self.written / 48))
+
+
 class Duplex:
     """24 kHz playout timeline and conservative, playback-only 16 kHz echo gate.
 

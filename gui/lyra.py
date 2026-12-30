@@ -11,6 +11,7 @@ from gui.style import hud_font
 from gui.widgets import IconButton
 from gui.lyra_review import Review
 from gui.lyra_volume import VoiceVolume
+from gui.lyra_actions import Actions, action_button
 from gui.lyra_preview import VoicePreview
 from core import lyra_context as context
 from gui.lyra_call import Call,choose_devices
@@ -221,7 +222,7 @@ class Hud(MainWindow):
         self._input.textChanged.connect(self._context_label)
         self._context_btn.setAccessibleName("Review context")
         self._context_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self._context_btn.setToolTip("Review context. With an empty draft, optionally enable voice actions for one Live call.")
+        self._context_btn.setToolTip("Review context. With an empty draft, review voice actions before starting Live.")
         self._context_btn.clicked.connect(self._review_context)
         self._code_btn=IconButton("chip",36,"CODE")
         self._code_btn.setAccessibleName("Hades Code and reasoning")
@@ -241,14 +242,26 @@ class Hud(MainWindow):
         self._window_checks={}
         self._project_job=None
         self._project_focus=None
-        self._voice_actions=QCheckBox("Voice actions · next call")
+        self.local_actions=Actions(self)
+        self._tasks_stack.widget(0).widget().layout().insertWidget(0,self.local_actions)
+        self._tasks_empty.hide()
+        self._routines_empty.setText("No routines in this session. Use Tasks for local actions.")
+        self._action_scope=False
+        self._voice_options=QWidget()
+        opts=QHBoxLayout(self._voice_options)
+        opts.setContentsMargins(0,0,0,0)
+        self._voice_actions=QCheckBox("Voice actions")
+        self._remember_actions=action_button("Remember","Remember or forget input transcription for manual Live calls")
+        self._remember_actions.clicked.connect(self._save_action_preference)
+        opts.addWidget(self._voice_actions,1)
+        opts.addWidget(self._remember_actions)
         self._voice_actions.setToolTip("Gemini transcribes this call. Try “open a browser for me”. "
                                        "Each action needs Allow once. Hades can copy an approved task to a draft.")
         self._voice_actions.setStyleSheet("QCheckBox {color:"+C.TEXT+";padding:2px;}"
             "QCheckBox::indicator:unchecked {border:1px solid "+C.TEXT_DIM+";background:"+C.BG+";}"
             "QCheckBox::indicator:checked {border:1px solid "+C.TEXT+";background:"+C.TEXT+";}")
         self._voice_actions.toggled.connect(self._action_hint)
-        self._cmd_panel.body.insertWidget(1,self._voice_actions)
+        self._cmd_panel.body.insertWidget(1,self._voice_options)
         self._engine=QComboBox()
         self._engine.setAccessibleName("Text model for both assistants")
         self._engine.setToolTip("Text only. F4 always uses Gemini Live. GLM needs a separate review per message.")
@@ -420,7 +433,46 @@ class Hud(MainWindow):
         self.digest=api.reviewed()
         if previous!=self.digest:
             self.recent.clear()
+        self._action_scope=api.actions_saved(self.digest)
+        self._voice_actions.setChecked(self._action_scope)
         self.ready_hint()
+
+    def _refresh_tasks(self):
+        super()._refresh_tasks()
+        if hasattr(self,"local_actions"):
+            self._tasks_empty.hide()
+
+    def _save_action_preference(self):
+        if self.call or self.pending or not self.digest:
+            return
+        enable=not self._action_scope
+        digest=self.digest
+        if enable:
+            ask=QMessageBox.question(self,"Remember voice actions?",
+                "Use Gemini input transcription for future manual calls with Lyra and Hades? "
+                "Google receives live audio and may use free-tier data for training. "
+                "Each action still needs your approval on screen. No microphone starts now. "
+                "This excludes reconnects and wake calls. Use Forget to revoke.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if ask!=QMessageBox.StandardButton.Yes or self.call or self.pending or digest!=self.digest:
+                return
+        try:
+            api.save_actions(digest,enable)
+        except (OSError,ValueError,api.Problem):
+            self._file_hint.setText("Could not change the saved preference. Check setup and permissions.")
+            return
+        self._action_scope=enable
+        self._voice_actions.setChecked(enable)
+        self._action_hint(enable)
+        self.local_actions.update_state("Voice actions saved for manual calls." if enable else "Saved voice actions removed.")
+
+    def _sync_action_controls(self):
+        self._voice_options.setVisible(not self.call)
+        self._remember_actions.setText("Forget" if self._action_scope else "Remember")
+        self._remember_actions.setEnabled(bool(self.digest) and (self._action_scope or self._voice_actions.isChecked()))
+        self._voice_actions.setText("Voice actions · saved" if self._action_scope and self._voice_actions.isChecked()
+                                    else "Voice actions · on" if self._voice_actions.isChecked() else "Voice actions · off")
 
     def engine_changed(self):
         try:
@@ -477,13 +529,16 @@ class Hud(MainWindow):
         self._input.setFocus()
 
     def _action_hint(self, checked):
-        if not self.call and checked:
-            self._file_hint.setText("F4 · Gemini transcribes this call for local actions. Each needs Allow once.")
-        elif not self.call and not self.pending:
-            self.ready_hint()
+        self._sync_action_controls()
+        if self.call or self.pending:
+            return
+        if checked:
+            self._file_hint.setText("Gemini transcribes the next call. Approve each action on screen.")
+        else:
+            self._file_hint.setText("Voice actions off for the next call. Typed commands still work.")
 
     def ready_hint(self):
-        self._voice_actions.setVisible(not self.call)
+        self._sync_action_controls()
         self.retry=None
         self._recovery.hide()
         configured=bool(self.digest)
@@ -501,6 +556,8 @@ class Hud(MainWindow):
         self.disconnect_ai()
         self.recent.clear()
         self.digest=None
+        self._action_scope=False
+        self._voice_actions.setChecked(False)
         self.ready_hint()
         try:
             api.remember(None)
@@ -513,7 +570,7 @@ class Hud(MainWindow):
     def disconnect_ai(self):
         self._project_focus=None
         self._cancel_project()
-        self._voice_actions.setChecked(False)
+        self._voice_actions.setChecked(self._action_scope)
         self._preview.stop()
         if self.call:
             self.call.end()
@@ -561,8 +618,11 @@ class Hud(MainWindow):
                         retry_until if retry_until is not None else monotonic()+900,True,extra,voice_notes,
                         bool(voice_actions and retry_until is None))
         self.call=Call(self,grant)
-        self._voice_actions.setChecked(False)
-        self._voice_actions.hide()
+        self._voice_actions.setChecked(self._action_scope)
+        self._voice_options.hide()
+        self.local_actions.details.setText("Activity  ·  This call")
+        self.local_actions.update_state("Live · actions by approval." if grant.voice_actions else
+                                  "Live · voice actions off. Type a command or enable before F4.")
         self.call.reconnected=retry_until is not None
         self.expire()
         action="Reconnecting · new session" if retry_until else "Connecting to Gemini Live"
@@ -628,9 +688,18 @@ class Hud(MainWindow):
     def _open_local_actions(self):
         self._local_action("/desktop")
 
+    @staticmethod
+    def _launch_targets(target):
+        apps=(target,) if isinstance(target,desktop.App) else target
+        if (type(apps) is tuple and 1<=len(apps)<=desktop.MAX_LAUNCHES and
+                all(any(a is known for known in desktop.APPS) for a in apps)
+                and len(set(apps))==len(apps)):
+            return apps
+        return ()
+
     def _local_action(self,target):
         from gui import lyra_desktop as panel
-        if self.pending or (self.call and not isinstance(target, desktop.App)):
+        if self.pending or (self.call and not self._launch_targets(target)):
             self._log.append_log("SYS: Finish the active request before using local actions.")
             return
         if target=="/gpu":
@@ -638,6 +707,7 @@ class Hud(MainWindow):
             self._show_content("GPU — Local",_metrics.snapshot()["gpu_details"])
             return
         if target=="unsupported":
+            self.local_actions.update_state("No action taken. Try “open a terminal” or /desktop.")
             self._log.append_log("SYS: No action taken or sent. Use /desktop for allowed apps and home files.")
             return
         if target in ("/desktop","/apps","/files"):
@@ -652,7 +722,22 @@ class Hud(MainWindow):
         if self.pending or not self.isVisible() or self.isMinimized():
             self._log.append_log("SYS: No app started. Wait for the current task.")
             return
-        self._launch_app(target)
+        self._launch_apps(self._launch_targets(target))
+
+    def _launch_apps(self,targets):
+        if not self.isVisible() or self.isMinimized() or not self._launch_targets(targets):
+            return
+        if len(targets)>1:
+            try:
+                for target in targets:
+                    desktop.launch_path(target)
+            except (api.Problem,OSError):
+                message=f"Cannot verify {target.name}. No apps started."
+                self.local_actions.update_state(message)
+                self._log.append_log("SYS: "+message)
+                return
+        for target in targets:
+            self._launch_app(target)
 
     @property
     def desktop_job(self):
@@ -661,13 +746,16 @@ class Hud(MainWindow):
     def _launch_app(self,target):
         from gui import lyra_desktop as panel
         if target in self._window_checks:
+            self.local_actions.update_state(f"Already checking {target.name}.")
             self._log.append_log(f"SYS: Already checking the {target.name} window.")
             return
         try:
             pid=panel.launch(target)
         except (api.Problem,OSError) as error:
+            self.local_actions.update_state(f"{target.name} unavailable. Check installation.")
             self._log.append_log("SYS: "+(str(error) if isinstance(error,api.Problem) else "App unavailable."))
             return
+        self.local_actions.update_state(f"{target.name} · checking window…")
         self._log.append_log(f"SYS: {target.name} · process started. Checking window…")
         if not self.call:
             self._file_hint.setText(f"Checking {target.name} window…")
@@ -677,6 +765,7 @@ class Hud(MainWindow):
 
     def _window_result(self,target,message):
         self._window_checks.pop(target,None)
+        self.local_actions.update_state(message)
         self._log.append_log("SYS: "+message)
         if not self.call and not self.pending:
             self._file_hint.setText(message)
@@ -723,6 +812,9 @@ class Hud(MainWindow):
         if not self._input.text().lstrip().casefold().startswith("/code "):
             self._draft_link=None
         self._code_btn.setVisible(coding)
+        if hasattr(self,"local_actions") and getattr(self,"_action_role",None)!=coding:
+            self._action_role=coding
+            self._sync_project()
         self._code_setup.setVisible(coding)
         if self._draft_link and coding:
             self._context_btn.setText("REVIEW DRAFT")
@@ -733,10 +825,28 @@ class Hud(MainWindow):
         target="MESSAGE" if self._input.text().strip() else "LIVE"
         self._context_btn.setText("CONTEXT / "+target if coding else "REVIEW CONTEXT   /   "+target)
 
+    def _sync_project(self):
+        hades=persona(self._assistant_name) is HADES
+        self.local_actions.role(hades,hades and bool(workspace.stored()))
+
+    def _project_shortcut(self):
+        if self._project_job:
+            self._cancel_project()
+            return
+        if self.call and not isinstance(self.call,Wake) and (access:=workspace.stored()):
+            self._scan_project(access,call=self.call)
+            return
+        if self.call or self.pending:
+            self.local_actions.update_state("Finish Live or the current reply before choosing a project.")
+            return
+        self._project_request(workspace.Task("scan"))
+
     def _cancel_project(self):
         if getattr(self, "_project_job", None):
             self._project_job.cancel()
             self._project_job=None
+            self._sync_project()
+            self.local_actions.update_state("Project scan cancelled.")
             if not self.call:
                 self._file_hint.setText("Project scan cancelled.")
 
@@ -748,26 +858,46 @@ class Hud(MainWindow):
         if len(query)>100 or (query and not query.isprintable()):
             self._log.append_log("SYS: Search for up to 100 printable characters.")
             return
+        self.local_actions.project.setText("Cancel scan")
+        self.local_actions.update_state("Scanning locally · no upload.")
         self._log.append_log("SYS: Scanning local project · no upload.")
         if not call:
             self._file_hint.setText("Indexing project locally · Esc cancels")
 
+        linked=access==workspace.stored()
+
         def run(box):
             try:
-                _,_,report,_=workspace.index(access,query,box.stop)
-                box.post(access,report,False)
+                rows,limited,report,_=workspace.index(access,query,box.stop)
+                kind="matches" if query else "eligible files"
+                state=f"{len(rows)} {kind} · "+("partial scan." if limited else "local only.")
+                box.post(access,report,False,state,linked)
             except (api.Problem,OSError,ValueError,RuntimeError):
-                box.post(access,"Folder unavailable or moved. Select it again in Code.",True)
+                box.post(access,"Folder unavailable or moved. Select it again in Code.",True,
+                         "Choose the project again in Code.")
 
         self._project_job=bridge().submit("Index",run,self._scan_result)
 
-    def _scan_result(self,access,message,failed):
+    def _scan_result(self,access,message,failed,state,linked=False):
         self._project_job=None
+        self._sync_project()
         if persona(self._assistant_name) is not HADES or not self.isVisible() or self.isMinimized():
             return
-        self._project_focus=access if not failed and access==workspace.stored() else None
+        self._project_focus=None
+        if not failed:
+            try:
+                access.verify()
+                if linked and workspace.stored()!=access:
+                    raise api.Problem("Link changed.")
+            except (OSError,RuntimeError,ValueError,api.Problem):
+                self._file_hint.setText("Project access changed. Scan again.")
+                self.local_actions.update_state("Project access changed. Scan again.")
+                return
+            if linked:
+                self._project_focus=access
         self._show_content("Local project",message)
-        result="Could not read the project." if failed else "Project report ready · local only."
+        self.local_actions.update_state(state)
+        result=state
         self._log.append_log("SYS: "+result)
         if not self.call and not self.pending:
             self._file_hint.setText(result)
@@ -815,11 +945,13 @@ class Hud(MainWindow):
             except (OSError, ValueError, RuntimeError, api.Problem):
                 self._log.append_log("SYS: Cannot read that project. Choose an owned, non-private folder.")
                 return
-        self._input.clear()
+        if self._input.text().strip() and workspace.intent(self._input.text(),linked=True,followup=True)==task:
+            self._input.clear()
         self._scan_project(access,task.query)
 
     def _clear_project_report(self):
         self._project_focus=None
+        self._sync_project()
         if self._content_title_lbl.text()=="LOCAL PROJECT":
             self._content_display.clear()
             self._content_panel.hide()
@@ -923,6 +1055,10 @@ class Hud(MainWindow):
                 self._input.clear()
             self._open_code(draft=draft)
             return
+        if cmd in ("/activity","/callstats"):
+            self._input.clear()
+            self.local_actions.show_details()
+            return
         if cmd=="/off":
             self._disconnect_button()
             self._input.clear()
@@ -936,7 +1072,7 @@ class Hud(MainWindow):
             self._project_request(task)
             return
         target=desktop.intent(text)
-        if self.pending or (self.call and not isinstance(target,desktop.App)):
+        if self.pending or (self.call and not self._launch_targets(target)):
             self._log.append_log("SYS: End the call or wait for the current reply.")
             return
         if target:
@@ -969,7 +1105,16 @@ class Hud(MainWindow):
             self._show_content(role.name+" — Local",local)
             return
         if cmd in ("help","/help"):
-            self._log.append_log(f"{role.name}: {role.voice} · /chat setup, /off disconnect, /memory facts, /desktop apps & files, /gpu metrics, /code Hades workspace, /project scan or /project forget. Context reviews a draft or Live. F11 fullscreen, F4 voice.")
+            self._show_content("Dashboard guide",
+                "Type “open a terminal and a browser” to start both immediately.\n"
+                "For spoken commands, check Voice actions before F4. Each operation needs Allow once.\n"
+                "Use Remember to keep transcription enabled for future manual calls.\n\n"
+                "/desktop   Apps and local file viewer\n/gpu   System graphics\n"
+                "/activity   Local actions and last call timings\n/memory   Review saved facts\n"
+                "/chat   Gemini setup\n/off   Disconnect\nF4   Start or end Live\nEsc   Interrupt\n\n"
+                "HADES   /   Code and projects\n"
+                "Type “scan this project” to choose a folder. Find code with /project search term.\n"
+                "/code   Review a coding task\n/project forget   Remove folder access")
             self._input.clear()
             return
         if cmd=="/chat":

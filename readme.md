@@ -49,21 +49,26 @@ With Gemini selected, Google processes submitted text and Live audio remotely an
 - **Setup → Chat** selects Gemini 3.1 Flash-Lite or OpenRouter GLM 5.3 Free for both assistants. The choice survives restart. F4 stays on Gemini Live.
 - After a Live failure, **GLM Free · text** selects the same text-only alternative. Set its key in **Hades → Code → Key settings**. Nothing from the call is forwarded. Each message requires **Send once** after review. The only inputs are the current typed text and persona instructions. The GLM endpoint and zero-price checks are the same as in Hades Code below. The provider may retain approved text. No paid retry or local model starts.
 
-### Voice actions for one call
+### Voice actions and playback
 
-1. Check **Voice actions · next call** in the Command panel, then press **F4** or **Start Live**. The checkbox resets each call. To inspect the prompt first, leave the composer empty and use **Review Context / Live** (Lyra) or **Context / Live** (Hades).
-2. Say one command, then pause. Watch the Command panel for the exact local proposal.
+1. Check **Voice actions** in Command before pressing **F4** or **Start Live**. By default, this enables input transcription for one call. **Remember** offers an optional separate confirmation to keep transcription on for manual calls with both roles. **Forget** removes this preference. Uncheck it to skip a single call. Replacing the reviewed key resets the preference. Wake and reconnect sessions always start with voice actions off. To inspect the prompt first, leave the composer empty and use **Review Context / Live** (Lyra) or **Context / Live** (Hades).
+2. Say one command, then pause. Watch Command for the exact local proposal. Spoken commands never execute without a click, even with **Remember** enabled.
 3. Choose **Allow once** or **Deny** within 12 seconds. Esc, ending the call, switching roles or speaking again can dismiss the proposal. Check the dashboard log for the result.
 
 | Example | What approval does |
 |---|---|
 | `Run a terminal`, `Open a browser for me` | Starts Kitty or Zen Browser from your home directory with no arguments. Dolphin and Antigravity are also supported. The earlier `Desktop, open Kitty` phrasing still works. |
+| `Could you open a terminal and a browser for me?` | Review the exact group in order. Up to three different registered apps can be requested together. Each window is checked separately. |
 | `Scan this project` | Hades displays a local report for the folder you linked. |
 | `Change the title in this project` | Hades copies the approved words into an empty composer as a `/code` draft for the linked folder. End the call and press Enter to inspect the task. |
 | `Desktop, show system status` | Displays local CPU, temperature, RAM and GPU readings. |
 | `Desktop, set voice volume to 40 percent` | Sets playback for this call only, from 0 to 75%. It leaves the system mixer, microphone and saved level unchanged. Moving the slider manually updates the saved level. |
 
-This option asks [Gemini Live](https://aistudio.google.com/api-reference/live) to transcribe the incoming speech it already receives. The app checks the input transcript at the turn boundary against a short command list and recent microphone activity. Late, ambiguous or incomplete speech may produce no proposal. Try one short command again. The app discards the input transcript after processing each turn. An approved coding draft stays in the composer until you use or clear it. Neither the approval nor the local result goes back to Gemini. Avoid speaking private content into a Live call. Model replies and remote tool calls cannot authorize actions.
+This option asks [Gemini Live](https://aistudio.google.com/api-reference/live) to transcribe the incoming speech it already receives. The dashboard checks the input transcript against a short command list and recent microphone activity. A stable match can appear while the assistant is still speaking. If a correction arrives while you review, the pending offer closes. Late, ambiguous or incomplete speech may produce no proposal. Try one short command again. The app discards the input transcript after processing each turn. An approved coding draft stays in the composer until you use or clear it. Neither the approval nor the local result goes back to Gemini. Avoid speaking private content into a Live call. Model replies and remote tool calls cannot authorize actions.
+
+Use **Tasks → Local actions** for direct app shortcuts. A process starting and a window appearing are reported separately. A matching active window can belong to an existing instance. A launch may succeed even if window verification times out.
+
+**Activity** or `/callstats` shows the current session’s recent local action results and a snapshot of the active or last Live call. It separates missing transcripts at turn end from late command matches and playback gaps. This view keeps no transcript or audio. The audio scheduler can hold small first packets for up to 120 ms initially, adapting up to 200 ms after gaps. A full opening buffer plays immediately. Interrupt discards buffered audio. First write measures the app’s delay from receiving audio to submitting samples to the player. Estimated gaps flag a depleted app queue. Neither number measures network latency or actual speaker output.
 
 ### What the assistants remember
 
@@ -94,7 +99,7 @@ Switch to **Hades → Code** or type `/code` followed by a question. This worksp
 
 ### Ask Hades about a folder
 
-Type **Scan this project** on the Hades dashboard and choose a project under your home folder. **No** scans it once. **Yes** remembers one folder for later requests, including after a restart. You can also select **Code → Choose project → Link**. To switch, select and link another folder. Use **Forget** or `/project forget` to revoke access without changing any source files.
+Click **Tasks → Choose project** or type **Scan this project** on the Hades dashboard and choose a project under your home folder. **No** scans it once. **Yes** remembers one folder for later requests, including after a restart. You can also select **Code → Link…**. To switch, select and link another folder. Use **Forget** or `/project forget` to revoke access without changing any source files.
 
 - **Scan this project** builds a fresh local index on demand. The report includes file types, folders, possible entry points, test paths and up to 24 paths. Larger searches show a partial result notice at the scan limit. Open **Code** for the tree.
 - **Find checkout in this project** or `/project checkout` searches paths and content. Matches inside files include the first matching line. Press **Esc** to cancel a dashboard scan.
@@ -104,11 +109,11 @@ The link stores the relative folder path and filesystem identity locally. It gra
 
 ### Find code and review a request
 
-1. **Choose project** opens a folder you own under your home directory. Search paths or file contents locally using a literal phrase. The tree shows relative paths and the first matching line number. **Cancel** stops a scan.
+1. **Choose folder to scan…** opens a folder you own under your home directory. **Link** remembers your selection. With no selected files, a request like **scan this project** shows **Scan locally** instead of a provider request. Search paths or file contents locally using a literal phrase. The tree shows relative paths and the first matching line number. **Cancel** stops a scan.
 2. Check files in the tree or use **Add file**. Inspect each selected snapshot before sharing. The limit is six existing files, 12,000 bytes per file and 36,000 bytes total. Use non-executable UTF-8 files with LF endings. Supported formats include Python, JavaScript, TypeScript, HTML, CSS, Java, C/C++, Go, Rust, JSON and Markdown.
 3. Enter the task and choose **Review request**. The outbound body includes the relative paths and complete contents of selected files. The tree, search queries, home path and unselected files stay local. Check for private data before **Send once**. Filters can miss secrets. Each change of provider needs a fresh review.
 
-Search stops after two seconds, 3,000 entries, roughly 2 MB of source or 180 results. It skips links, special files, hidden folders, common caches, binary data and suspected private material. It checks a conservative subset of nested `.gitignore` rules and does not re-include negated paths. **Limit reached** means results are partial. Select a narrower folder or use **Add file** for a known path.
+Files above 12,000 bytes through 128 KiB are **search only**. They can appear in local results but cannot be shared or patched through Code. The report marks partial scans and explains skipped entries. Search stops after two seconds, 3,000 entries, roughly 2 MB of source or 180 results. It skips links, special files, hidden folders, common caches, binary data and suspected private material. It checks a conservative subset of nested `.gitignore` rules and does not re-include negated paths. **Limit reached** means results are partial. Select a narrower folder or use **Add file** for a known path.
 
 ### Inspect, apply and undo
 
@@ -123,6 +128,8 @@ Hades checks all source snapshots again, writes one file at a time using atomic 
 The runner uses Bubblewrap on Linux and standard-library unittest discovery. It runs in a new network and process namespace with read-only copies of selected files under `/project`, system runtime libraries, a cleared environment and a temporary 4 MiB scratch area. The real project and home are not mounted. Limits include six seconds elapsed, three CPU seconds, 192 MiB address space and 16 KiB of output. There is no package installation, model-triggered execution or automatic host retry. If isolation is unavailable, any manual command shown is for review in a separate sandbox. An exit code describes that run only. Inspect the number of tests and the untrusted output before drawing conclusions.
 
 ## Milestones
+
+- Live playback now adapts to uneven packet delivery. The dashboard adds grouped launches, review status and per-call timing. Hades can scan a linked project directly from Tasks and report larger search-only sources. Tests used simulated audio and providers, disposable project fixtures and isolated Wayland app launches. Real headset and network conditions still require a live trial.
 
 - Both dashboards recognize natural app requests in text and opted-in Live calls. Hades adds a revocable project link, on-demand local reports, file suggestions and reviewed spoken task drafts.
 

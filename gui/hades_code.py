@@ -87,6 +87,7 @@ class CodeDesk(QDialog):
         self.files = ()
         self.access = None
         self.linked = workspace.stored()
+        self.scan_report = ""
         self.suggestions = ()
         self.test_stop = None
         box = QVBoxLayout(self)
@@ -101,7 +102,8 @@ class CodeDesk(QDialog):
             self.models.addItem(f"{route.label}   ·   {route.model}")
         self.settings = button("Key settings", self.keys)
         row(box, title, self.models, self.settings)
-        self.folder = button("Choose project", self.choose_root)
+        self.folder = button("Choose folder to scan…", self.choose_root)
+        self.folder.setToolTip("Scan once locally. Use Link to remember a folder for later requests.")
         self.open = button("Add file…", self.choose_file)
         self.check = button("Check Python", self.check_source)
         self.tests = button("Run tests…", self.run_tests)
@@ -123,15 +125,18 @@ class CodeDesk(QDialog):
         self.path.setStyleSheet(f"color:{C.PRI}")
         self.link = button("Link", self.toggle_link)
         self.link.setAccessibleName("Remember or forget project access")
-        self.link.setToolTip("Allow Hades to scan this folder on later requests, or revoke the link.")
+        self.link.setToolTip("Choose or remember a project for future local reads. Forget revokes that access.")
         self.link.setFixedWidth(80)
         row(left, self.path, self.link)
         self.query = QLineEdit()
         self.query.setMaxLength(100)
         self.query.setPlaceholderText("Search path or text…")
         self.query.setAccessibleName("Search this project locally")
+        self.query.setClearButtonEnabled(True)
+        self.query.textChanged.connect(self.query_changed)
         self.query.returnPressed.connect(self.search)
-        self.find = button("Search", self.search)
+        self.find = button("Scan", self.search)
+        self.find.setToolTip("Search paths and text locally. Clear the field to rescan the folder.")
         row(left, self.query, self.find)
         self.tree = QTreeWidget()
         self.tree.setHeaderHidden(True)
@@ -139,7 +144,7 @@ class CodeDesk(QDialog):
         self.tree.setAccessibleName("Local project files, check to include")
         self.tree.itemChanged.connect(self.choose_item)
         left.addWidget(self.tree, 3)
-        self.scan_status = label("Search stays on this device.")
+        self.scan_status = label("Choose a folder for one scan, or Link to remember it.")
         left.addWidget(self.scan_status)
         self.suggest = button("Find files for task", self.suggest_files)
         self.suggest.setToolTip("Rank relevant local files using the task. Nothing is sent.")
@@ -178,7 +183,8 @@ class CodeDesk(QDialog):
         self.result.setReadOnly(True)
         self.result.setFont(mono_font(10))
         self.result.setAccessibleName("Hades response, local source or proposed diff")
-        self.result.setPlaceholderText("Selected source, plan, diff and local check results appear here.")
+        self.result.setPlaceholderText("Local reports and selected files appear here. No provider key is needed "
+                                       "to scan or search. Only checked files can enter a reviewed request.")
         right.addWidget(self.result, 3)
         self.close_btn = button("Close", self.reject)
         self.restore = button("Undo patch", lambda: self.write(True))
@@ -215,14 +221,26 @@ class CodeDesk(QDialog):
         self.fallback.hide()
         self.refresh()
 
+    def scan_request(self):
+        if not self.files and self.task.document().characterCount() <= 241:
+            task = workspace.intent(self.task.toPlainText().strip())
+            if task and task.kind == "scan":
+                return task
+        return None
+
     def refresh(self):
         idle = self.job is None
         for widget in (self.models, self.settings, self.folder, self.task):
             widget.setEnabled(idle)
         self.open.setEnabled(idle and self.root is not None)
         saved = self.linked
-        self.link.setEnabled(idle and bool(self.access or saved))
-        self.link.setText("Forget" if saved and self.access in (None, saved) else "Link")
+        self.link.setEnabled(idle)
+        self.link.setText("Forget" if saved and self.access in (None, saved) else
+                          "Link" if self.access else "Link…")
+        if self.access:
+            scope = "LINKED" if self.access == saved else "ONCE"
+            self.path.setText(scope + "   /   " + self.root.name[:22])
+            self.path.setToolTip(str(self.root))
         self.suggest.setEnabled(idle and not self.proposed and bool(self.root and self.task.toPlainText().strip()))
         self.include.setVisible(bool(self.suggestions))
         self.include.setEnabled(idle)
@@ -237,10 +255,12 @@ class CodeDesk(QDialog):
         self.tests.setEnabled((idle and bool(self.files)) or self.test_stop is not None)
         self.apply.setEnabled(idle and self.proposed is not None)
         self.restore.setEnabled(idle and self.undo_text is not None)
+        self.send.setText("Scan locally" if self.scan_request() else "Review request")
         self.send.setEnabled(idle and bool(self.task.toPlainText().strip()))
         self.close_btn.setText("Close" if idle else "Cancel and close")
 
     def cancel(self, *_):
+        self._resume.stop()
         if self.test_stop:
             self.test_stop.set()
         self.stop_search()
@@ -319,59 +339,98 @@ class CodeDesk(QDialog):
         self.stop_search()
         self.undo_text = None
         self.query.clear()
-        self.path.setText("LOCAL   /   " + root.name[:22])
-        self.path.setToolTip(str(root))
         self.attach(None)
-        self.search(task=self.task.toPlainText().strip())
+        if request := self.scan_request():
+            self.local_request(request)
+        else:
+            self.search(task=self.task.toPlainText().strip())
+
+    def clear_root(self):
+        self.stop_search()
+        self.root = self.access = self.undo_text = None
+        self.path.setText("LOCAL   /   No project")
+        self.path.setToolTip("")
+        self.tree.clear()
+        self.query.clear()
+        self.attach(None)
+        self.scan_status.setText("Choose a folder for one scan, or Link to remember it.")
+
+    def verify_access(self):
+        if not self.access or (self.access == self.linked and self.access != workspace.stored()):
+            raise routes.Problem("Project access changed. Choose the folder again.")
+        return self.access.verify()
 
     def toggle_link(self):
         if self.job or not self.current():
             return
         previous = workspace.stored()
+        if self.linked != previous:
+            self.linked = previous
+            self.clear_root()
+            self.status.setText("Project link changed. Reopen Code to review it.")
+            return
         try:
             if previous and self.access in (None, previous):
                 workspace.remember(None)
-                self.stop_search()
-                self.root = self.access = self.undo_text = None
-                self.path.setText("LOCAL   /   No project")
-                self.path.setToolTip("")
-                self.tree.clear()
-                self.attach(None)
-                self.scan_status.setText("Search stays on this device.")
+                self.clear_root()
                 self.status.setText("Link removed and local selection cleared. Files are unchanged.")
-            elif self.access:
-                access = self.access
+            else:
+                access = self.access or self.pick_root()
+                if not access:
+                    return
                 if not review(self, "Link folder", "Allow local project access across restarts?",
                               str(access.root) + "\n\nHades may read eligible source files here on your next project "
-                              "request or when you open Code. This replaces any earlier link. No background scan, "
+                              "request or when you open Code. Files over 12,000 bytes and up to 128 KiB are "
+                              "search only. This replaces any earlier link. No background scan, "
                               "automatic sharing or write permission. Use Forget or /project forget to revoke.",
                               "Allow local reads of this folder"):
                     return
-                if not self.current() or self.access != access:
+                if not self.current() or self.access not in (None, access) or workspace.stored() != previous:
                     return
                 workspace.remember(access)
+                self.linked = access
+                if not self.access:
+                    self.bind(access)
                 self.status.setText("Linked for Hades · ask “scan this project” from the dashboard.")
         except (OSError, ValueError, RuntimeError, routes.Problem):
             self.status.setText("Could not change local access. Check the folder and settings.")
         self.linked = workspace.stored()
         self.refresh()
 
-    def choose_root(self):
+    def pick_root(self):
         if self.job or not self.current():
             return
-        name = QFileDialog.getExistingDirectory(self, "Choose an owned project", str(Path.home()),
+        name = QFileDialog.getExistingDirectory(self, "Choose an owned project for local scanning", str(Path.home()),
                                                QFileDialog.Option.DontResolveSymlinks)
-        if name:
+        if name and self.current():
             try:
-                self.bind(workspace.Access.inspect(name))
-            except (OSError, ValueError, RuntimeError, routes.Problem):
+                return workspace.Access.inspect(name)
+            except routes.Problem as error:
+                self.status.setText(str(error))
+            except (OSError, ValueError, RuntimeError):
                 self.status.setText("Choose an accessible project folder you own, without links.")
+
+    def choose_root(self):
+        if access := self.pick_root():
+            self.bind(access)
+
+    def query_changed(self):
+        self.stop_search()
+        self.tree.clear()
+        self.suggestions = ()
+        self.include.hide()
+        if self.scan_report and self.result.toPlainText() == self.scan_report:
+            self.result.clear()
+        self.scan_report = ""
+        self.find.setText("Search" if self.query.text().strip() else "Scan")
+        self.scan_status.setText("Press Enter to search locally." if self.query.text().strip()
+                                 else "Press Scan for all eligible files.")
 
     def stop_search(self):
         if self.scan_job:
             self.scan_job.cancel()
             self.scan_job = None
-            self.find.setText("Search")
+            self.find.setText("Search" if self.query.text().strip() else "Scan")
             self.scan_status.setText("Search cancelled.")
 
     def suggest_files(self):
@@ -383,7 +442,7 @@ class CodeDesk(QDialog):
         if not self.suggestions or self.job:
             return
         try:
-            self.access.verify()
+            self.verify_access()
             chosen = list(self.files)
             selected = {s.name for s in chosen}
             for name in self.suggestions:
@@ -404,29 +463,56 @@ class CodeDesk(QDialog):
         if self.scan_job:
             self.stop_search()
             return
+        if self.access == self.linked and self.access != workspace.stored():
+            self.clear_root()
+            self.status.setText("Link changed. Choose the folder again.")
+            return
         access, query = self.access, self.query.text()
-        self.suggestions = ()
-        self.include.hide()
+        self.query_changed()
 
         def scan(box):
             try:
-                items, limited, report, suggestions = workspace.index(access, query, box.stop, task=task)
-                box.post(items, f"{len(items)} files · " + ("limit reached" if limited else "local only"),
-                         task, report, suggestions)
-            except (OSError, ValueError, RuntimeError, routes.Problem):
-                box.post([], "Scan failed. Check folder and ignore rules.")
+                stats = project.ScanStats()
+                items, limited, report, suggestions = workspace.index(access, query, box.stop, task=task,
+                                                                      inventory=stats)
+                unit = ("match" if len(items) == 1 else "matches") if query.strip() else (
+                    "file" if len(items) == 1 else "files")
+                result = f"{len(items)} {unit}"
+                if not stats.checked:
+                    result = "No eligible source"
+                if stats.search_only:
+                    result += f" · {len(stats.search_only)} search only"
+                result += " · partial scan" if limited else " · local only"
+                box.post(box, access, items, result, task, report, suggestions, stats.search_only)
+            except routes.Problem as error:
+                box.post(box, access, [], str(error))
+            except (OSError, ValueError, RuntimeError):
+                box.post(box, access, [], "Folder unavailable. Choose it again or check its ignore rules.")
 
-        self.tree.clear()
         self.find.setText("Cancel")
-        self.scan_status.setText("Checking local files…")
-        self.scan_job = bridge().submit("Project", scan, self.show_tree)
+        self.scan_status.setText("Scanning locally… No upload.")
+        self.scan_job = bridge().submit("Project", scan, self.finish_scan)
 
-    def show_tree(self, rows, message, task="", report="", suggestions=()):
+    def finish_scan(self, job, access, rows, message, task="", report="", suggestions=(), search_only=()):
+        if job is not self.scan_job:
+            return
         self.scan_job = None
-        self.find.setText("Search")
+        self.find.setText("Search" if self.query.text().strip() else "Scan")
+        if not self.current() or self.access != access:
+            return
+        try:
+            self.verify_access()
+        except (OSError, ValueError, RuntimeError, routes.Problem):
+            self.clear_root()
+            self.status.setText("Project access changed. Choose the folder again.")
+            return
+        self.show_tree(rows, message, task, report, suggestions, search_only)
+
+    def show_tree(self, rows, message, task="", report="", suggestions=(), search_only=()):
         self.scan_status.setText(message)
-        if (not self.job and not self.proposed and report and (task or not self.files) and
+        if (not self.job and not self.proposed and report and
                 (not task or task == self.task.toPlainText().strip())):
+            self.scan_report = report
             self.result.setPlainText(report)
             self.suggestions = suggestions
             self.include.setVisible(bool(suggestions))
@@ -442,6 +528,11 @@ class CodeDesk(QDialog):
                         folders[key] = QTreeWidgetItem(folders[parent], [part])
                     parent = key
                 item = QTreeWidgetItem(folders[parent], [leaf + (f"   ·   L{line}" if line else "")])
+                if rel in search_only:
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setText(0, item.text(0) + "  ·  search only")
+                    item.setToolTip(0, rel + "\nOver 12,000 bytes. Local search only, no sharing or edits.")
+                    continue
                 item.setData(0, Qt.ItemDataRole.UserRole, rel)
                 item.setToolTip(0, rel)
             tree.expandToDepth(1 if not self.query.text() else 8)
@@ -475,7 +566,7 @@ class CodeDesk(QDialog):
 
     def add_path(self, path):
         try:
-            self.access.verify()
+            self.verify_access()
             self.attach(project.inspect(self.root, path))
         except routes.Problem as error:
             self.status.setText(str(error))
@@ -528,14 +619,28 @@ class CodeDesk(QDialog):
         self.models.setCurrentIndex(routes.ROUTES.index(routes.GLM))
         self.ask()
 
+    def local_request(self, request):
+        if not self.root:
+            self.choose_root()
+            return
+        if len(request.query) > self.query.maxLength() or (request.query and not request.query.isprintable()):
+            self.status.setText("Search for up to 100 printable characters.")
+            return
+        self.stop_search()
+        self.query.setText(request.query)
+        self.search()
+
     def ask(self):
         if self.job or not self.current():
+            return
+        if request := self.scan_request():
+            self.local_request(request)
             return
         route, task, snapshot = self.route, self.task.toPlainText(), self.files
         source = tuple((src.name, src.text) for src in snapshot) or ""
         try:
             if snapshot:
-                self.access.verify()
+                self.verify_access()
             for src in snapshot:
                 src.current()
             body = routes.payload(route, task, source)
@@ -549,7 +654,7 @@ class CodeDesk(QDialog):
             if not self.current() or task != self.task.toPlainText() or snapshot is not self.files or route is not self.route:
                 return
             if snapshot:
-                self.access.verify()
+                self.verify_access()
             for src in snapshot:
                 src.current()
         except routes.Problem as error:
@@ -615,7 +720,7 @@ class CodeDesk(QDialog):
             return
         action = "Undo patch" if undo else "Apply patch"
         try:
-            self.access.verify()
+            self.verify_access()
             patch.verify()
             contents = patch.review()
             scope = ("All listed files will be replaced individually. "
@@ -625,7 +730,7 @@ class CodeDesk(QDialog):
             if (not self.current() or self.job or patch is not (self.undo_text if undo else self.proposed)
                     or self.root != patch.files[0].root):
                 return
-            self.access.verify()
+            self.verify_access()
             files, inverse = patch.apply(patches.digest(contents))
             self.undo_text = inverse
             self.set_files(files)
@@ -646,7 +751,7 @@ class CodeDesk(QDialog):
         if not self.current() or self.job or not self.files:
             return
         try:
-            self.access.verify()
+            self.verify_access()
             run = runner.Run(self.files)
         except (routes.Problem, OSError, RuntimeError, ValueError) as error:
             self.test_result(None, str(error) if isinstance(error, routes.Problem) else runner.MANUAL)

@@ -20,6 +20,9 @@ def describe(request, access=None):
         if request.kind == "draft":
             return f"Copy to Hades Code draft · {root}\n{request.query}\nNo send or edit."
         return f"Scan locally · {root}" + (f"\nFind ‘{request.query}’" if request.query else "")
+    if request.kind == "launches":
+        targets = [f"{app.name} · {desktop.launch_path(app)}" for app in request.apps]
+        return "Open all · no arguments · start in home\n" + "\n".join(targets)
     if request.kind == "launch":
         path = desktop.launch_path(request.app)
         return f"Open {request.app.name} · {path}\nNo arguments · start in home"
@@ -74,6 +77,8 @@ class ActionReview(QWidget):
         self.timer.stop()
         self.hide()
         self.deleteLater()
+        if result != "approved once":
+            self.call.window.local_actions.update_state(f"Voice action · {result}.")
         self.call.window._log.append_log(f"SYS: Voice · {self.request.kind} · {result}")
         return True
 
@@ -115,8 +120,10 @@ class ActionReview(QWidget):
             return
         if not self.dismiss("approved once"):
             return
-        if request.kind == "launch":
-            home._launch_app(request.app)
+        call.approved += 1
+        home.local_actions.update_state("Approved once · "+request.kind+".")
+        if request.kind in ("launch", "launches"):
+            home._launch_apps(request.apps if request.kind == "launches" else (request.app,))
         elif request.kind == "project":
             home._scan_project(self.access, request.query, call=call)
         elif request.kind == "draft":
