@@ -49,12 +49,30 @@ With Gemini selected, Google processes submitted text and Live audio remotely an
 - **Setup → Chat** selects Gemini 3.1 Flash-Lite or OpenRouter GLM 5.3 Free for both assistants. The choice survives restart. F4 stays on Gemini Live.
 - After a Live failure, **GLM Free · text** selects the same text-only alternative. Set its key in **Hades → Code → Key settings**. Nothing from the call is forwarded. Each message requires **Send once** after review. The only inputs are the current typed text and persona instructions. The GLM endpoint and zero-price checks are the same as in Hades Code below. The provider may retain approved text. No paid retry or local model starts.
 
+### Background calls and workspace moves
+
+Start Live with **F4** and switch apps or workspaces as usual. On a desktop with a working system tray, choose **Tasks → To tray · keep mic on** during a call or minimize the window. The microphone stays live and Google still receives your speech. Click the tray microphone to return. Right-click to interrupt a reply, make playback quieter or louder for this call, or **End Live**. With Voice actions enabled, you can also say “End the call” or “Akhiri panggilan.” The muted tray icon lets you restore the dashboard after the call ends. Closing the dashboard ends the call. No call starts on login. Wake sessions and reconnects require a visible dashboard. If the tray is missing, keep the dashboard open on another workspace. A lock, missing safety sensor, CPU temperature of 88 °C or higher, or loss of the tray while hidden stops capture. Let the laptop cool before starting again.
+
+Both assistants understand these typed and spoken requests on Hyprland with Lua dispatchers. For speech, enable **Voice actions**. The expanded **Hands-free apps** permission covers numbered workspaces and direct launches. Earlier installs may need to approve this expanded scope once.
+
+| Request | Behavior |
+|---|---|
+| Open Spotify on workspace 2 | Moves the existing verified window or starts the app once and waits for its window. |
+| Move it to workspace 5 | Moves the last verified single window within five minutes. If the app handed off to another process, name it explicitly. |
+| Move Kitty from workspace three to five | Selects a single Kitty window on workspace 3, even if other workspaces have terminals. |
+| Undo the last move | Returns the last moved window to its previous workspace if it is still there and unchanged. Also available as `/undo-move`. |
+| Pindahkan terminal ke ruang kerja tiga | Moves a single verified Kitty window without starting a second terminal. |
+
+**Tasks → Workspaces** (or `/workspaces`) shows registered apps and verified open windows. Pick the destination, then select an app to open or one exact window to move. **F5** refreshes the list. **Alt+D**, **Alt+A** and **Alt+W** focus the destination, app and window controls. The one-step undo is local to this run and never closes an app. Window titles and the workspace list stay local.
+
+Specify one registered app and a workspace from 1 to 99. Placement does not follow the moved window. A new app may briefly take focus while opening. The assistant checks the window identity and destination locally. Multiple matches, unsupported executable wrappers, special workspaces, pinned, grouped or fullscreen windows can prevent placement. Check **Activity** for the result. A request that needs a separate approval must be repeated with the dashboard open.
+
 ### Voice actions and playback
 
 1. Check **Voice actions** in Command before pressing **F4** or **Start Live**. By default, this enables input transcription for one call. **Remember** offers an optional separate confirmation to keep transcription on for manual calls with both roles. **Forget** removes this preference. Uncheck it to skip a single call. Replacing the reviewed key resets the preference. Wake and reconnect sessions always start with voice actions off. To inspect the prompt first, leave the composer empty and use **Review Context / Live** (Lyra) or **Context / Live** (Hades).
 2. For direct launches, turn on **Tasks → Hands-free apps** before starting Live. This separate permission starts off by default. It covers Lyra and Hades and persists across restarts. Anyone the mic picks up could trigger a launch. Turn it off in Tasks at any time, including during a call. Removing saved voice actions, changing the reviewed key or changing the program list clears or invalidates the permission.
 3. Say “Open a terminal and a browser.” The dashboard checks the complete request and recent speech, then gives you a short pause to cancel with **Esc**. Check the log for each result. English and Indonesian requests work, including “Tolong buka terminal dan browser.”
-4. With hands-free off, review the exact app request in Command. Other operations still need **Allow once** or **Deny** within 12 seconds. Esc, ending the call, switching roles or speaking again can dismiss a pending request.
+4. With hands-free off, review the exact app or workspace request in Command. Project actions, system reports and voice-requested volume changes still need **Allow once** or **Deny** within 12 seconds. Esc, ending the call, switching roles or speaking again can dismiss a pending request.
 
 | Example | Local action |
 |---|---|

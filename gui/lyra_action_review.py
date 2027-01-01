@@ -20,6 +20,16 @@ def describe(request, access=None):
         if request.kind == "draft":
             return f"Copy to Hades Code draft · {root}\n{request.query}\nNo send or edit."
         return f"Scan locally · {root}" + (f"\nFind ‘{request.query}’" if request.query else "")
+    if request.kind == "undo_move":
+        if access is None:
+            raise api.Problem("No window move to undo.")
+        return access.label
+    if request.kind in ("move","place"):
+        from core.lyra_spaces import resolve
+        app = resolve(request,access)
+        verb = "Open or move" if request.kind == "place" else "Move"
+        source = f" from workspace {request.origin}" if request.origin else ""
+        return f"{verb} {app.name}{source} to workspace {request.workspace} · {desktop.launch_path(app)}"
     if request.kind == "launches":
         targets = [f"{app.name} · {desktop.launch_path(app)}" for app in request.apps]
         return "Open all · no arguments · start in home\n" + "\n".join(targets)
@@ -98,13 +108,20 @@ class ActionReview(QWidget):
             return
         home = call.window
         call.check()
-        if (not call.can_review() or not self.isVisible() or monotonic() >= self.deadline
+        if (not call.can_review() or not self.isVisible() or not home.isVisible()
+                or home.isMinimized() or monotonic() >= self.deadline
                 or home.pending or call.grant.digest != api.reviewed()):
             self.dismiss("unavailable or expired")
             return
         request = self.request
         try:
-            if self.access is not None:
+            if request.kind=="undo_move":
+                if self.access is not home.spaces.windows.undo_token:
+                    self.dismiss("last move changed")
+                    return
+            elif request.kind=="move" and request.app is None:
+                self.access = self.access.confirmed(home._recent_app)
+            elif self.access is not None:
                 from core.hades_workspace import stored
                 if stored() != self.access or home._assistant_name != "HADES":
                     self.dismiss("project access changed")
@@ -122,7 +139,9 @@ class ActionReview(QWidget):
             return
         call.approved += 1
         home.local_actions.update_state("Approved once · "+request.kind+".")
-        if request.kind in ("launch", "launches"):
+        if request.kind in ("move","place","undo_move"):
+            home._place(request, self.access, call)
+        elif request.kind in ("launch", "launches"):
             home._launch_apps(request.apps if request.kind == "launches" else (request.app,))
         elif request.kind == "project":
             home._scan_project(self.access, request.query, call=call)

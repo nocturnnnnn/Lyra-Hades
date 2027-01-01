@@ -42,6 +42,21 @@ class WindowCheck:
         self.box.post(self.app, message)
 
 
+def _verified(box, message, window, pid):
+    # A launcher may hand off to an existing instance. A class match alone
+    # can report its presence but must never become the target of "move it".
+    if isinstance(box, WindowCheck) and window.get("pid") == pid:
+        from core.lyra_spaces import identify
+        try:
+            pinned = identify(window, box.app)
+        except desktop.Problem:
+            pass
+        else:
+            box.box.post(box.app, message, pinned)
+            return
+    box.post(message)
+
+
 def verify_window(box, app, pid):
     """A started process may exit or hand off to an existing window."""
     if "HYPRLAND_INSTANCE_SIGNATURE" in os.environ:
@@ -54,7 +69,8 @@ def verify_window(box, app, pid):
                 window = json.loads(result.stdout)
                 if (window.get("mapped") and str(window.get("class")).casefold() in app.classes):
                     same = window.get("pid") == pid
-                    box.post(app.name + (" · launched window active." if same else " · matching window active."))
+                    message = app.name + (" · launched window active." if same else " · matching window active.")
+                    _verified(box, message, window, pid)
                     return
                 # The user can switch focus while the application starts. For
                 # background windows require both the launched PID and class.
@@ -67,7 +83,7 @@ def verify_window(box, app, pid):
                                 and str(client.get("class")).casefold() in app.classes):
                             number = client.get("workspace", {}).get("id")
                             suffix = f" on workspace {number}" if type(number) is int and number > 0 else ""
-                            box.post(app.name + " · launched window verified" + suffix + ".")
+                            _verified(box, app.name + " · launched window verified" + suffix + ".", client, pid)
                             return
             except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
                 break

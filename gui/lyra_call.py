@@ -95,6 +95,10 @@ def choose_devices(window):
 
 
 def allowed():
+    return safety_reason() is None
+
+
+def safety_reason():
     try:
         path=Path(os.environ["XDG_RUNTIME_DIR"])/"hypr"/os.environ["HYPRLAND_INSTANCE_SIGNATURE"]/".socket.sock"
         with socket.socket(socket.AF_UNIX) as s:
@@ -102,13 +106,20 @@ def allowed():
             s.connect(str(path))
             s.sendall(b"j/locked")
             if json.loads(s.recv(512)).get("locked") is not False:
-                return False
+                return "Screen locked or lock status unavailable."
+    except (OSError,KeyError,ValueError,AttributeError):
+        return "Cannot verify the Hyprland lock state."
+    try:
         for sensor in Path("/sys/class/hwmon").glob("hwmon*"):
             if (sensor/"name").read_text().strip()=="k10temp":
-                return 0<int((sensor/"temp1_input").read_text())<88000
+                value=int((sensor/"temp1_input").read_text())
+                if value>=88000:
+                    return f"CPU {value/1000:.1f} °C · Live limit 88 °C. Let it cool before restarting."
+                if value>0:
+                    return None
     except (OSError,KeyError,ValueError,AttributeError):
         pass
-    return False
+    return "CPU temperature sensor unavailable."
 
 
 async def _cancellable_stream(grant,mic,box):
@@ -137,6 +148,7 @@ class Call(QObject):
         self.duplex=Duplex()
         self.speaking=False
         self.reconnected=False
+        self.manual=True
         self.started=monotonic()
         self.notice=False
         self.remote_interrupts=0
@@ -198,10 +210,14 @@ class Call(QObject):
         if monotonic()>=self.expires:
             self.end("Session expired at the 15-minute limit. Press F4 for a new call.")
             return
-        if not self.window.isVisible() or self.window.isMinimized():
-            self.end("Call stopped while the dashboard was hidden.")
+        if (not self.window.isVisible() or self.window.isMinimized()) and not self.background_active():
+            self.end("Call stopped · no visible dashboard or tray indicator.")
         elif not allowed():
-            self.end("Safety stop · screen lock, high temperature or sensor unavailable.")
+            self.end("Safety stop · "+(safety_reason() or "Safety check interrupted."))
+
+    def background_active(self):
+        tray=getattr(self.window,"background",None)
+        return bool(tray and tray.active(self))
 
     def start(self):
         if not self.begin():
@@ -298,12 +314,15 @@ class Call(QObject):
 
     def on_listening(self):
         self.window._set_muted(False)
+        if hasattr(self.window,"background"):
+            self.window.background.start(self)
         extra=" · reply excerpts on" if self.grant.voice_notes else ""
         if self.grant.voice_actions:
             extra+=" · hands-free apps" if self.grant.hands_free else " · voice actions by approval"
         else:
             extra+=" · voice actions off"
-        self.window._file_hint.setText(api.LIVE+" · mic on"+extra+" · F4 ends call")
+        state="Live · mic stays on in tray" if self.background_active() else api.LIVE+" · mic on"
+        self.window._file_hint.setText(state+extra+" · F4 ends call")
         self.window._mute_btn.set_look("mic","END CALL","RED")
 
     def can_review(self):
@@ -313,7 +332,8 @@ class Call(QObject):
                 and not self.reconnected and not self.transport_closed.is_set()
                 and self.grant.role.name==self.window._assistant_name and not self.notice
                 and self.phase=="active" and self.capturing and self.rec is not None
-                and not self.window._muted and self.window.isVisible() and not self.window.isMinimized()
+                and not self.window._muted
+                and ((self.window.isVisible() and not self.window.isMinimized()) or self.background_active())
                 and monotonic()<self.expires)
 
     def _cancel_launch(self):
@@ -332,10 +352,17 @@ class Call(QObject):
                 and not self.skip and self.review is None
                 and api.hands_free_saved(self.grant.digest))
 
+    def _action_access(self,request):
+        if request.kind=="undo_move":
+            return self.window.spaces.windows.undo_token
+        if request.kind=="move" and request.app is None:
+            return self.window._recent_app
+        return None
+
     def _queue_direct(self,request):
         from core.lyra_voice_actions import Request
         from gui.lyra_action_review import describe
-        if (type(request) is not Request or request.kind not in ("launch","launches")
+        if (type(request) is not Request or request.kind not in ("launch","launches","move","place","undo_move")
                 or not request.valid() or self.queued_launch or not self.can_review()):
             return
         now=monotonic()
@@ -351,11 +378,13 @@ class Call(QObject):
             self.window.local_actions.update_state("Repeated launch skipped.")
             return
         try:
-            target=describe(request)
+            recent=self._action_access(request)
+            target=describe(request,recent)
         except (api.Problem,OSError,ValueError,RuntimeError):
-            self.window.local_actions.update_state("Cannot verify the app. Nothing opened.")
+            self.window.local_actions.update_state("No verified move to undo." if request.kind=="undo_move"
+                                                   else "Cannot verify the app. Try naming it explicitly.")
             return
-        self.queued_launch=(request,at,target)
+        self.queued_launch=(request,at,target,recent)
         # Let a trailing correction, cancellation, mute or Esc withdraw the
         # request before starting a process. No sleeps on the GUI thread.
         self.launch_delay.start(400)
@@ -366,12 +395,15 @@ class Call(QObject):
         self._cancel_launch()
         if not entry or not self.current():
             return
-        request,at,target=entry
+        request,at,target,recent=entry
         self.check()
         if not self._direct_allowed() or not 0<=monotonic()-at<=MAX_AGE:
             return
         try:
-            if describe(request)!=target:
+            current=self._action_access(request)
+            if request.kind=="move" and request.app is None and recent:
+                recent=recent.confirmed(current)
+            if describe(request,recent)!=target or recent is not current:
                 raise api.Problem("Target changed.")
         except (api.Problem,OSError,ValueError,RuntimeError):
             self.window.local_actions.update_state("App changed or unavailable. Nothing opened.")
@@ -379,7 +411,10 @@ class Call(QObject):
         self.launch_history.append((monotonic(),request))
         self.direct_count+=1
         self.window._log.append_log("SYS: Hands-free · direct app request matched.")
-        self.window._launch_apps(request.apps or (request.app,))
+        if request.kind in ("place","move","undo_move"):
+            self.window._place(request,recent,self)
+        else:
+            self.window._launch_apps(request.apps or (request.app,))
 
     def finish_request(self,request):
         # Consume the speech evidence even on ordinary or rejected turns.
@@ -390,8 +425,14 @@ class Call(QObject):
         if not 0<=monotonic()-at<=MAX_AGE:
             self.window.local_actions.update_state("Voice command expired. Please repeat it.")
             return
+        if getattr(request,"kind",None)=="end_live" and request.valid():
+            self.end("You ended the call by voice.")
+            return
         from gui.lyra_action_review import ActionReview,describe
-        access=None
+        if not self.window.isVisible() or self.window.isMinimized():
+            self.window.local_actions.update_state("Return to the dashboard and repeat to review.")
+            return
+        access=self._action_access(request)
         if getattr(request, "kind", None) in ("project", "draft"):
             from core.hades_workspace import stored
             if self.grant.role.name!="HADES" or not (access:=stored()):
@@ -517,6 +558,8 @@ class Call(QObject):
         if not self.current():
             return
         self.cancel_review()
+        if hasattr(self.window, '_cancel_placement'):
+            self.window._cancel_placement(self)
         if self.phase=="connecting":
             self.end("Connection cancelled.")
             return
@@ -572,7 +615,7 @@ class Call(QObject):
                 if kind=="late_action":
                     self.late_matches+=1
                 if (kind=="late_action" and self.grant.hands_free and
-                        getattr(data,"kind","") in ("launch","launches")):
+                        getattr(data,"kind","") in ("launch","launches","move","place","undo_move")):
                     self._queue_direct(data)
                 else:
                     self.finish_request(data)
@@ -645,6 +688,8 @@ class Call(QObject):
             if not self.current():
                 return
             self.finish_request(data)
+            if not self.current():
+                return
             self.reply_open=False
             if self.grant.voice_notes and self.caption.strip() and not self.skip:
                 self.window.recent.add(self.grant.role,self.caption.strip())
@@ -696,6 +741,9 @@ class Call(QObject):
         if not active:
             return
         self.window.call=None
+        if hasattr(self.window,"background"):
+            self.window.background.finish(self)
+            self.window._cancel_placement(self)
         self.window._cancel_project()
         self.window._voice_control.end_call()
         self.window._set_muted(True)

@@ -57,10 +57,16 @@ class Actions(QWidget):
             grid.addWidget(b, i//2, i%2)
             self.shortcuts.append(b)
         body.addLayout(grid)
+        self.workspaces = action_button("Workspaces", "Open, move or undo a window placement · /workspaces")
+        body.addWidget(self.workspaces)
         self.hands_free = action_button("Hands-free apps · Off",
             "Allow clear spoken requests to open trusted apps during manual Live calls. Click to change.")
         self.hands_free.clicked.connect(home._toggle_hands_free)
         body.addWidget(self.hands_free)
+        self.background = action_button("To tray · keep mic on",
+            "Hide the dashboard while Live continues. Use the tray microphone to return or end.")
+        self.background.hide()
+        body.addWidget(self.background)
         self.project = action_button("Scan project", "Scan a linked project locally, or choose a folder")
         self.project.clicked.connect(home._project_shortcut)
         body.addWidget(self.project)
@@ -74,7 +80,7 @@ class Actions(QWidget):
     def role(self, hades, linked):
         self.project.setVisible(hades)
         self.project.setText("Scan project" if linked else "Choose project…")
-        self.status.setText("Try “open a terminal and a browser”." if not self.events else self.events[-1][1])
+        self.status.setText("Try “open a terminal on workspace 2”." if not self.events else self.events[-1][1])
 
     def update_state(self, text):
         self.events.append((strftime("%H:%M:%S"), text))

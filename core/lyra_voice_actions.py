@@ -26,9 +26,21 @@ class Request:
     percent: int | None = None
     query: str = ""
     apps: tuple[App, ...] = ()
+    workspace: int | None = None
+    origin: int | None = None
 
     def valid(self):
         if type(self.kind) is not str or type(self.query) is not str or type(self.apps) is not tuple:
+            return False
+        if self.origin is not None and not (self.kind=="move" and type(self.origin) is int
+                                            and 1 <= self.origin <= 99):
+            return False
+        if self.kind in ("move","place"):
+            return (type(self.workspace) is int and 1 <= self.workspace <= 99
+                    and not self.query and self.percent is None and not self.apps
+                    and ((self.kind=="move" and self.app is None)
+                         or any(self.app is entry for entry in REGISTERED)))
+        if self.workspace is not None:
             return False
         if self.kind == "launches":
             return (self.app is None and self.percent is None and not self.query
@@ -55,7 +67,7 @@ class Request:
             return self.percent is None and any(self.app is app for app in REGISTERED)
         if self.kind == "volume":
             return self.app is None and type(self.percent) is int and 0 <= self.percent <= 75
-        return self.kind == "status" and self.app is None and self.percent is None
+        return self.kind in ("status","undo_move","end_live") and self.app is None and self.percent is None
 
 
 def parse(text):
@@ -63,6 +75,15 @@ def parse(text):
     text = spoken_text(text, MAX_TEXT)
     if not text:
         return None
+    from core.lyra_desktop import direct_command
+    if direct_command(text) in ("end this call", "end the call", "end our call", "end call",
+                                "hang up", "stop the call", "stop this call", "akhiri panggilan",
+                                "akhiri panggilan ini", "tutup telepon"):
+        return Request("end_live")
+    from core.lyra_spaces import parse as placement
+    action = placement(text)
+    if action:
+        return action
     apps = launch_targets(text)
     if apps:
         return Request("launch", app=apps[0]) if len(apps) == 1 else Request("launches", apps=apps)

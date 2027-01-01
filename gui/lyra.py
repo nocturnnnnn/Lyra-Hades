@@ -217,6 +217,7 @@ class Hud(MainWindow):
         self._file_hint.setText("Local · F4 for Gemini chat or voice")
         self._input.setPlaceholderText("Ask a question…")
         self._drop_zone.hide()
+        self._drop_zone._anim_tmr.stop()
         self._context_btn=IconButton("chip",36,"REVIEW CONTEXT   /   LIVE")
         self._draft_link=None
         self._input.textChanged.connect(self._context_label)
@@ -244,6 +245,12 @@ class Hud(MainWindow):
         self._project_focus=None
         self._direct_apps=False
         self.local_actions=Actions(self)
+        from gui.lyra_background import Background
+        self.background=Background(self)
+        from gui.lyra_space_control import WorkspaceControl
+        self._recent_app=None
+        self.spaces=WorkspaceControl(self)
+        self.local_actions.workspaces.clicked.connect(self.spaces.open)
         self._tasks_stack.widget(0).widget().layout().insertWidget(0,self.local_actions)
         self._tasks_empty.hide()
         self._routines_empty.setText("No routines in this session. Use Tasks for local actions.")
@@ -453,7 +460,7 @@ class Hud(MainWindow):
                 return
             names=", ".join(a.name for a in desktop.REGISTERED)
             decision=QMessageBox.question(self,"Hands-free app launches",
-                "Let Lyra and Hades open these apps without a click when Voice actions is on?\n\n"
+                "Let Lyra and Hades open or move these apps to numbered workspaces without a click when Voice actions is on?\n\n"
                 +names+"\n\nDirect spoken requests only, with no arguments. Anyone within "
                 "mic range could trigger them. Gemini transcribes speech. No files, commands or "
                 "results are sent by the launcher. Wake and reconnect are excluded. "
@@ -467,6 +474,7 @@ class Hud(MainWindow):
             self._direct_apps=False
             if self.call:
                 self.call.cancel_review()
+                self._cancel_placement(self.call)
             self._sync_action_controls()
         try:
             api.save_hands_free(digest,enable)
@@ -651,7 +659,7 @@ class Hud(MainWindow):
         else:
             self._start_live(voice_actions=self._voice_actions.isChecked())
 
-    def _start_live(self,extra=None,voice_notes=False,*,retry_until=None,voice_actions=False):
+    def _start_live(self,extra=None,voice_notes=False,*,retry_until=None,voice_actions=False,from_wake=False):
         self._preview.stop()
         self._persona_fade.finish()
         if extra is None:
@@ -666,6 +674,7 @@ class Hud(MainWindow):
                         bool(voice_actions and retry_until is None and self._direct_apps
                              and api.hands_free_saved(self.digest)))
         self.call=Call(self,grant)
+        self.call.manual=not from_wake and retry_until is None
         self._voice_actions.setChecked(self._action_scope)
         self._sync_action_controls()
         self.local_actions.details.setText("Activity  ·  This call")
@@ -684,6 +693,8 @@ class Hud(MainWindow):
             self._preview.stop()
         elif self.call:
             self.call.interrupt()
+        elif self.spaces.job:
+            self._cancel_placement()
         elif self._project_job:
             self._cancel_project()
         elif self.pending:
@@ -716,6 +727,8 @@ class Hud(MainWindow):
         if self.call:
             self.call.end()
         self.expire()
+        self.spaces.close_panel()
+        self._cancel_placement()
         super()._toggle_persona()
 
     def _open_audio_devices(self):
@@ -773,8 +786,16 @@ class Hud(MainWindow):
             return
         self._launch_apps(self._launch_targets(target))
 
+    def _cancel_placement(self, call=None):
+        self.spaces.cancel(call)
+
+    def _place(self,request,recent=None,call=None):
+        self.spaces.request(request,recent,call)
+
     def _launch_apps(self,targets):
-        if not self.isVisible() or self.isMinimized() or not self._launch_targets(targets):
+        background=self.call and self.background.active(self.call)
+        if ((not background and (not self.isVisible() or self.isMinimized()))
+                or not self._launch_targets(targets)):
             return
         if len(targets)>1:
             try:
@@ -785,8 +806,11 @@ class Hud(MainWindow):
                 self.local_actions.update_state(message)
                 self._log.append_log("SYS: "+message)
                 return
+        self._recent_app=None
         for target in targets:
             self._launch_app(target)
+        if len(targets)>1:
+            self._recent_app=None
 
     @property
     def desktop_job(self):
@@ -804,6 +828,8 @@ class Hud(MainWindow):
             self.local_actions.update_state(f"{target.name} unavailable. Check installation.")
             self._log.append_log("SYS: "+(str(error) if isinstance(error,api.Problem) else "App unavailable."))
             return
+        from core.lyra_spaces import Recent
+        self._recent_app=Recent(target,pid,monotonic())
         self.local_actions.update_state(f"{target.name} · checking window…")
         self._log.append_log(f"SYS: {target.name} · process started. Checking window…")
         if not self.call:
@@ -812,8 +838,13 @@ class Hud(MainWindow):
             panel.verify_window(panel.WindowCheck(box,target),target,pid)
         self._window_checks[target]=bridge().submit("Window",check,self._window_result)
 
-    def _window_result(self,target,message):
+    def _window_result(self,target,message,pin=None):
         self._window_checks.pop(target,None)
+        recent=self._recent_app
+        if pin and recent and recent.app is target and recent.pid==pin.pid and not recent.window:
+            from dataclasses import replace
+            self._recent_app=replace(recent,window=pin)
+        self.background.result(message)
         self.local_actions.update_state(message)
         self._log.append_log("SYS: "+message)
         if not self.call and not self.pending:
@@ -823,6 +854,9 @@ class Hud(MainWindow):
         super().showEvent(event)
         if hasattr(self,"_expiry"):
             self._expiry.start()
+            for timer in (self._metric_tmr,self._tasks_tmr,self._clock_tmr):
+                timer.start()
+            self.background.shown()
             QTimer.singleShot(0,self.expire)
 
     def changeEvent(self,event):
@@ -833,7 +867,10 @@ class Hud(MainWindow):
             self._cancel_project()
             self._preview.stop()
             if self.call:
-                self.call.end()
+                if not self.background.active(self.call):
+                    self.call.end()
+                elif self.call.review:
+                    self.call.review.dismiss("dashboard minimized")
             self.hud._tmr.stop()
         elif event.type() in (QEvent.Type.WindowStateChange,QEvent.Type.ActivationChange):
             self.expire()
@@ -842,11 +879,20 @@ class Hud(MainWindow):
         self._cancel_project()
         self.hud._tmr.stop()
         self._expiry.stop()
-        if self.call:
+        for timer in (self._metric_tmr,self._tasks_tmr,self._clock_tmr):
+            timer.stop()
+        self.spaces.close_panel()
+        if self.call and self.call.review:
+            self.call.review.dismiss("dashboard hidden")
+        if self.call and not ((self.background.parked or self.isMinimized() or event.spontaneous())
+                              and self.background.active(self.call)):
             self.call.end()
         super().hideEvent(event)
 
     def closeEvent(self,event):
+        self.spaces.close_panel()
+        self._cancel_placement()
+        self.background.shutdown()
         self._voice_control.flush()
         for job in self._window_checks.values():
             job.cancel()
@@ -1104,6 +1150,10 @@ class Hud(MainWindow):
                 self._input.clear()
             self._open_code(draft=draft)
             return
+        if cmd in ("/workspaces","/windows","show my workspaces","show my windows"):
+            self._input.clear()
+            self.spaces.open()
+            return
         if cmd in ("/activity","/callstats"):
             self._input.clear()
             self.local_actions.show_details()
@@ -1114,6 +1164,17 @@ class Hud(MainWindow):
             return
         if isinstance(self.call,Wake):
             self.call.end()
+        from core import lyra_spaces as spaces
+        request=spaces.parse(text)
+        if request:
+            self._input.clear()
+            access=(self.spaces.windows.undo_token if request.kind=="undo_move" else
+                    self._recent_app if request.app is None else None)
+            self._place(request,access)
+            return
+        if spaces.looks_like_request(text) and not desktop.launch_targets(text):
+            self._log.append_log("SYS: Name one registered app and a workspace from 1 to 99.")
+            return
         linked=workspace.stored() if role.name==HADES.name else None
         task=workspace.intent(text,linked=bool(linked),followup=bool(linked and self._project_focus==linked))
         self._project_focus=None
@@ -1157,6 +1218,9 @@ class Hud(MainWindow):
             self._show_content("Dashboard guide",
                 "Type “open a terminal and a browser” to start both immediately.\n"
                 "Enable Voice actions before F4. Tasks → Hands-free apps opens named apps without a click.\n"
+                "Try “open Spotify on workspace 2” or “move it to workspace 5”.\n"
+                "/workspaces   Pick a window · /undo-move   Reverse its last verified move\n"
+                "In Live, To tray keeps the mic on. Say “end the call” with Voice actions on.\n"
                 "Remember saves transcription for manual calls. Other actions still need approval.\n\n"
                 "/desktop   Apps and local file viewer\n/gpu   System graphics\n"
                 "/activity   Local actions and last call timings\n/memory   Review saved facts\n"

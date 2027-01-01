@@ -80,7 +80,7 @@ class Wake(Call):
             self.end("Hey Jarvis detected.")
             if self.start_live and home.digest and not home.pending:
                 # A separate new session and capture process, no wake samples.
-                home._start_live(extra="")
+                home._start_live(extra="",from_wake=True)
             else:
                 QApplication.alert(home)
                 home._input.setFocus()

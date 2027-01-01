@@ -37,7 +37,7 @@ class ActionTurns:
         if self.changed:
             return
         if self.suggestion or self.offered:
-            if request != (self.suggestion or self.proposed):
+            if not self._agrees(request, self.suggestion or self.proposed):
                 self.cancel()
             return
         self.suggestion = request
@@ -56,14 +56,22 @@ class ActionTurns:
         self.words.add(fragment)
         self.last_input = monotonic()
 
+    @staticmethod
+    def _agrees(hint, request):
+        # Workspace numbers are resolved from user input alone. A matching
+        # launch hint never changes a move into an open or erases the target.
+        return (hint == request or request is not None and
+                (request.kind in ("move", "place") and hint.kind=="launch"
+                 and hint.app is request.app))
+
     def _check(self, request):
-        if self.suggestion and self.suggestion != request:
+        if self.suggestion and not self._agrees(self.suggestion, request):
             self.cancel()
             return False
         return True
 
     def _automatic(self, request):
-        return self.hands_free and request and request.kind in ("launch", "launches")
+        return self.hands_free and request and request.kind in ("launch", "launches", "move", "place", "undo_move")
 
     def poll(self, *, responding=False, generated=False):
         """Offer an early match without waiting for audio playback to finish."""
@@ -88,7 +96,7 @@ class ActionTurns:
         if request is None or not self._check(request):
             return
         if late:
-            if self.late_hint and self.late_hint != request:
+            if self.late_hint and not self._agrees(self.late_hint, request):
                 self.cancel()
                 return
             # A transcript trailing a completed response has ambiguous turn
@@ -98,7 +106,7 @@ class ActionTurns:
             self.notify("late_action", request)
             return
         direct = self._automatic(request)
-        if direct and not self.generated:
+        if (direct or request.kind=="end_live") and not self.generated:
             return
         self.offered = True
         self.proposed = request
